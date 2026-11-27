@@ -8,7 +8,7 @@ A private **AI Code Plagiarism Checker & Clean Rewriter** powered by Google Vert
 
 - **Friends-Only Google Sign-In & Admin Access Manager**
   - Cryptographically verifies Google Sign-In ID tokens (`google-auth`) and checks an Admin-managed allowlist before granting `HttpOnly` signed session cookies.
-  - **Admin Panel (`role === "admin"`):** Grant access by Gmail, approve or dismiss pending access requests, pause/enable friends, adjust daily Vertex API run quotas, and track daily usage.
+  - **Admin Panel (`/admin`):** Open `/admin` directly in the browser URL or click the **Admin** tab in the top bar (visible only to `ADMIN_EMAIL`) to grant access by Gmail, approve or dismiss pending access requests, pause/enable friends, adjust daily Vertex API run quotas, and track daily usage.
   - **Persistent Allowlist Storage:** Supports **Google Cloud Storage** (`ALLOWLIST_GCS_BUCKET`) on Cloud Run or local JSON (`backend/data/allowlist.json`) during local development.
 - **Hybrid AI Plagiarism Scan (`Check Plag`)**
   - Combines stateless Vertex AI evaluation (75%) with local style heuristics (25%) to flag docstrings, `Step 1` comments, defensive boilerplate, verbose naming, and ChatGPT-style blank-line paragraphing directly inside Monaco Editor.

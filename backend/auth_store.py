@@ -50,6 +50,10 @@ class QuotaExceededError(AuthError):
     """Raised when a friend exceeds their daily request quota."""
 
 
+class AllowlistStoreError(Exception):
+    """Raised when reading or writing the allowlist store (local or GCS) fails."""
+
+
 def get_auth_config() -> dict[str, Any]:
     """Read auth, admin, and allowlist persistence settings from environment."""
     load_dotenv(BACKEND_DIR / ".env", override=False)
@@ -115,18 +119,26 @@ def _get_gcp_access_token() -> str:
 def _read_store_unlocked() -> dict[str, Any]:
     cfg = get_auth_config()
     if cfg["gcs_bucket"]:
-        token = _get_gcp_access_token()
-        obj_encoded = quote(cfg["gcs_object"], safe="")
-        url = f"https://storage.googleapis.com/storage/v1/b/{cfg['gcs_bucket']}/o/{obj_encoded}?alt=media"
-        resp = requests.get(url, headers={"Authorization": f"Bearer {token}"}, timeout=10)
-        if resp.status_code == 404:
-            return _empty_store()
-        resp.raise_for_status()
-        data = resp.json()
+        try:
+            token = _get_gcp_access_token()
+            obj_encoded = quote(cfg["gcs_object"], safe="")
+            url = f"https://storage.googleapis.com/storage/v1/b/{cfg['gcs_bucket']}/o/{obj_encoded}?alt=media"
+            resp = requests.get(url, headers={"Authorization": f"Bearer {token}"}, timeout=10)
+            if resp.status_code == 404:
+                return _empty_store()
+            resp.raise_for_status()
+            data = resp.json()
+        except Exception as exc:
+            raise AllowlistStoreError(
+                f"Failed to read allowlist from GCS bucket '{cfg['gcs_bucket']}': {exc}"
+            ) from exc
     else:
         if not LOCAL_ALLOWLIST_PATH.is_file():
             return _empty_store()
-        data = json.loads(LOCAL_ALLOWLIST_PATH.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(LOCAL_ALLOWLIST_PATH.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise AllowlistStoreError(f"Failed to read local allowlist JSON: {exc}") from exc
 
     if not isinstance(data, dict):
         return _empty_store()
@@ -139,22 +151,30 @@ def _write_store_unlocked(data: dict[str, Any]) -> None:
     cfg = get_auth_config()
     payload = json.dumps(data, indent=2)
     if cfg["gcs_bucket"]:
-        token = _get_gcp_access_token()
-        obj_encoded = quote(cfg["gcs_object"], safe="")
-        url = f"https://storage.googleapis.com/upload/storage/v1/b/{cfg['gcs_bucket']}/o?uploadType=media&name={obj_encoded}"
-        resp = requests.post(
-            url,
-            data=payload.encode("utf-8"),
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json",
-            },
-            timeout=10,
-        )
-        resp.raise_for_status()
+        try:
+            token = _get_gcp_access_token()
+            obj_encoded = quote(cfg["gcs_object"], safe="")
+            url = f"https://storage.googleapis.com/upload/storage/v1/b/{cfg['gcs_bucket']}/o?uploadType=media&name={obj_encoded}"
+            resp = requests.post(
+                url,
+                data=payload.encode("utf-8"),
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json",
+                },
+                timeout=10,
+            )
+            resp.raise_for_status()
+        except Exception as exc:
+            raise AllowlistStoreError(
+                f"Failed to write allowlist to GCS bucket '{cfg['gcs_bucket']}': {exc}"
+            ) from exc
     else:
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        LOCAL_ALLOWLIST_PATH.write_text(payload, encoding="utf-8")
+        try:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            LOCAL_ALLOWLIST_PATH.write_text(payload, encoding="utf-8")
+        except OSError as exc:
+            raise AllowlistStoreError(f"Failed to write local allowlist JSON: {exc}") from exc
 
 
 def verify_google_token(token_str: str) -> dict[str, Any]:

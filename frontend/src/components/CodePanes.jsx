@@ -336,10 +336,10 @@ export default function CodePanes({
               type="button"
               onClick={onLoadSample}
               className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800/80 px-2 py-1 text-[11px] font-medium text-slate-300 hover:bg-slate-800 hover:text-white transition cursor-pointer"
-              title="Load sample AI-generated code"
+              title={`Load sample ${language} code into the editor`}
             >
               <FlaskConical className="h-3 w-3 text-violet-400" />
-              <span>Sample</span>
+              <span>Try Sample</span>
             </button>
 
             <button
@@ -404,7 +404,12 @@ export default function CodePanes({
           </div>
         )}
 
-        <div className="flex-1 min-h-[280px]">
+        <div className="relative flex-1 min-h-[280px]">
+          {!code && (
+            <div className="pointer-events-none absolute top-3 left-14 z-10 text-xs font-mono text-slate-500">
+              Paste your {language} code here, or click &quot;Try Sample&quot; above...
+            </div>
+          )}
           <Editor
             height="100%"
             theme="vs-dark"

@@ -15,6 +15,7 @@ from auth_store import (
     SESSION_COOKIE_NAME,
     SESSION_TTL_SECONDS,
     AccessDeniedError,
+    AllowlistStoreError,
     AuthError,
     QuotaExceededError,
     authorize_user_profile,
@@ -39,10 +40,13 @@ from sandbox import (
 )
 from vertex_client import (
     MissingVertexKeyError,
+    VertexAttachmentError,
     VertexAuthError,
     VertexClientError,
     VertexModelError,
     VertexQuotaError,
+    VertexSafetyError,
+    VertexTruncationError,
     audit_code,
     extract_problem_contract,
     generate_clean_code,
@@ -724,12 +728,20 @@ def _map_exception_to_error(exc: Exception) -> tuple[str, str, int]:
         return "CANCELLED", str(exc), 499
     if isinstance(exc, MissingVertexKeyError):
         return "MISSING_VERTEX_KEY", str(exc), 400
+    if isinstance(exc, VertexAttachmentError):
+        return "INVALID_ATTACHMENT", str(exc), 400
+    if isinstance(exc, VertexSafetyError):
+        return "VERTEX_SAFETY_BLOCKED", str(exc), 422
+    if isinstance(exc, VertexTruncationError):
+        return "VERTEX_TRUNCATED", str(exc), 502
     if isinstance(exc, VertexAuthError):
         return "VERTEX_AUTH_ERROR", str(exc), 403
     if isinstance(exc, VertexQuotaError):
         return "VERTEX_QUOTA_ERROR", str(exc), 429
     if isinstance(exc, VertexModelError):
         return "VERTEX_MODEL_ERROR", str(exc), 400
+    if isinstance(exc, AllowlistStoreError):
+        return "STORE_ERROR", str(exc), 502
     if isinstance(exc, VertexClientError):
         return "VERTEX_ERROR", str(exc), 502
     return "INTERNAL_ERROR", f"Unexpected server error: {exc}", 500
@@ -842,7 +854,7 @@ def _require_admin() -> tuple[dict[str, Any] | None, tuple[Response, int] | None
     if err:
         return None, err
     if not user or user.get("role") != "admin":
-        return None, (jsonify({"error": "Admin access required.", "code": "FORBIDDEN"}), 403)
+        return None, (jsonify({"error": "Admin privileges are required for /admin.", "code": "ADMIN_FORBIDDEN"}), 403)
     return user, None
 
 

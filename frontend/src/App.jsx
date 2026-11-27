@@ -4,7 +4,14 @@ import CodePanes from "./components/CodePanes.jsx";
 import AuditPanel from "./components/AuditPanel.jsx";
 import AuthGate from "./components/AuthGate.jsx";
 import AdminPanel from "./components/AdminPanel.jsx";
-import { AlertOctagon, X, Loader2 } from "lucide-react";
+import { ApiError, normalizeApiError, parseJsonErrorResponse } from "./utils/errorCodes.js";
+import { AlertOctagon, X, Loader2, ShieldAlert, ArrowLeft } from "lucide-react";
+
+function getViewFromPathname() {
+  return window.location.pathname.toLowerCase().startsWith("/admin")
+    ? "admin"
+    : "workspace";
+}
 
 const SAVED_RISK_STORAGE_KEY = "plagremover_saved_max_risk";
 
@@ -249,12 +256,12 @@ export default function App() {
   const [requestingAccess, setRequestingAccess] = useState(false);
   const [requestSentMsg, setRequestSentMsg] = useState("");
 
-  const [activeView, setActiveView] = useState("workspace");
+  const [activeView, setActiveView] = useState(() => getViewFromPathname());
   const [adminState, setAdminState] = useState(null);
   const [adminLoading, setAdminLoading] = useState(false);
 
   const [language, setLanguage] = useState("C++");
-  const [code, setCode] = useState(SAMPLE_SNIPPETS["C++"]);
+  const [code, setCode] = useState("");
   const [problemStatement, setProblemStatement] = useState("");
   const [questionAttachment, setQuestionAttachment] = useState(null);
   const [extractingQuestion, setExtractingQuestion] = useState(false);
@@ -271,7 +278,7 @@ export default function App() {
 
   const [runningAction, setRunningAction] = useState(null);
   const [pipelineStatus, setPipelineStatus] = useState("");
-  const [errorMsg, setErrorMsg] = useState("");
+  const [errorState, setErrorState] = useState(null);
 
   const [result, setResult] = useState(null);
   const [auditedCode, setAuditedCode] = useState("");
@@ -292,46 +299,93 @@ export default function App() {
     }
   }, []);
 
+  const navigateView = useCallback((nextView) => {
+    const targetPath = nextView === "admin" ? "/admin" : "/";
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState({}, "", targetPath);
+    }
+    setActiveView(nextView);
+    setErrorState(null);
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => {
+      setActiveView(getViewFromPathname());
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  const handleApiFailure = useCallback(
+    (err, fallbackStatus = 500) => {
+      const normalized = normalizeApiError(err, fallbackStatus);
+      setErrorState(normalized);
+
+      if (normalized.code === "UNAUTHORIZED" || normalized.code === "AUTH_NOT_CONFIGURED") {
+        fetchSession();
+      } else if (normalized.code === "QUOTA_EXCEEDED") {
+        fetchSession();
+      } else if (normalized.code === "ACCESS_DENIED") {
+        setAuthState((prev) => ({ ...prev, user: null }));
+        fetchSession();
+      }
+      return normalized;
+    },
+    [fetchSession]
+  );
+
   const fetchAdminUsers = useCallback(async () => {
     setAdminLoading(true);
     try {
       const res = await fetch("/api/admin/users", { credentials: "include" });
       if (!res.ok) {
-        const d = await res.json().catch(() => ({}));
-        throw new Error(d.error || "Failed to load admin allowlist");
+        throw await parseJsonErrorResponse(res);
       }
       const data = await res.json();
       setAdminState(data);
     } catch (err) {
-      setErrorMsg(err.message);
+      handleApiFailure(err);
     } finally {
       setAdminLoading(false);
     }
-  }, []);
+  }, [handleApiFailure]);
 
-  const fetchHealth = useCallback(async (probe = false) => {
-    setHealthChecking(true);
-    try {
-      const res = await fetch(probe ? "/api/health?probe=1" : "/api/health", {
-        credentials: "include",
-      });
-      if (!res.ok) throw new Error("Health endpoint returned error");
-      const data = await res.json();
-      setHealth(data);
-      if (probe && data.api_probe && !data.api_probe.api_ok) {
-        setErrorMsg(`Vertex AI probe failed: ${data.api_probe.error}`);
-      } else if (probe && data.api_probe?.api_ok) {
-        setErrorMsg("");
-        setPipelineStatus(
-          `Vertex AI verified live (${data.api_probe.model} @ ${data.api_probe.location} · ${data.api_probe.latency_ms}ms).`
-        );
+  const fetchHealth = useCallback(
+    async (probe = false) => {
+      setHealthChecking(true);
+      try {
+        const res = await fetch(probe ? "/api/health?probe=1" : "/api/health", {
+          credentials: "include",
+        });
+        if (!res.ok) {
+          throw await parseJsonErrorResponse(res);
+        }
+        const data = await res.json();
+        setHealth(data);
+        if (probe && data.api_probe && !data.api_probe.api_ok) {
+          setErrorState({
+            code: "VERTEX_ERROR",
+            status: 502,
+            message: `Vertex AI probe failed: ${data.api_probe.error}`,
+          });
+        } else if (probe && data.api_probe?.api_ok) {
+          setErrorState(null);
+          setPipelineStatus(
+            `Vertex AI verified live (${data.api_probe.model} @ ${data.api_probe.location} · ${data.api_probe.latency_ms}ms).`
+          );
+        }
+      } catch (err) {
+        if (probe) {
+          handleApiFailure(err);
+        } else {
+          setHealth({ status: "offline", key_found: false, key_valid: false });
+        }
+      } finally {
+        setHealthChecking(false);
       }
-    } catch {
-      setHealth({ status: "offline", key_found: false, key_valid: false });
-    } finally {
-      setHealthChecking(false);
-    }
-  }, []);
+    },
+    [handleApiFailure]
+  );
 
   useEffect(() => {
     fetchSession();
@@ -401,12 +455,13 @@ export default function App() {
     await fetch("/api/auth/logout", { method: "POST", credentials: "include" }).catch(() => {});
     setAuthState((prev) => ({ ...prev, user: null }));
     setAdminState(null);
-    setActiveView("workspace");
+    navigateView("workspace");
     setResult(null);
+    setErrorState(null);
   };
 
   const handleAddFriend = async (payload) => {
-    setErrorMsg("");
+    setErrorState(null);
     try {
       const res = await fetch("/api/admin/users", {
         method: "POST",
@@ -414,12 +469,12 @@ export default function App() {
         credentials: "include",
         body: JSON.stringify(payload),
       });
+      if (!res.ok) throw await parseJsonErrorResponse(res);
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Failed to add friend.");
       setAdminState(data.state);
       return true;
     } catch (err) {
-      setErrorMsg(err.message);
+      handleApiFailure(err);
       return false;
     }
   };
@@ -432,11 +487,11 @@ export default function App() {
         credentials: "include",
         body: JSON.stringify({ status }),
       });
+      if (!res.ok) throw await parseJsonErrorResponse(res);
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Failed to update status.");
       setAdminState(data.state);
     } catch (err) {
-      setErrorMsg(err.message);
+      handleApiFailure(err);
     }
   };
 
@@ -448,11 +503,11 @@ export default function App() {
         credentials: "include",
         body: JSON.stringify({ daily_limit }),
       });
+      if (!res.ok) throw await parseJsonErrorResponse(res);
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Failed to update limit.");
       setAdminState(data.state);
     } catch (err) {
-      setErrorMsg(err.message);
+      handleApiFailure(err);
     }
   };
 
@@ -462,11 +517,11 @@ export default function App() {
         method: "DELETE",
         credentials: "include",
       });
+      if (!res.ok) throw await parseJsonErrorResponse(res);
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Failed to remove friend.");
       setAdminState(data.state);
     } catch (err) {
-      setErrorMsg(err.message);
+      handleApiFailure(err);
     }
   };
 
@@ -476,23 +531,23 @@ export default function App() {
         method: "DELETE",
         credentials: "include",
       });
+      if (!res.ok) throw await parseJsonErrorResponse(res);
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Failed to dismiss request.");
       setAdminState(data.state);
     } catch (err) {
-      setErrorMsg(err.message);
+      handleApiFailure(err);
     }
   };
 
   const handleLanguageChange = (nextLang) => {
-    const isUsingAnySample = Object.values(SAMPLE_SNIPPETS).some(
-      (sample) => sample.trim() === code.trim()
-    );
+    const isUsingAnySample =
+      Boolean(code.trim()) &&
+      Object.values(SAMPLE_SNIPPETS).some((sample) => sample.trim() === code.trim());
     setLanguage(nextLang);
-    if (!code.trim() || isUsingAnySample) {
+    if (isUsingAnySample) {
       setCode(SAMPLE_SNIPPETS[nextLang] || "");
       setResult(null);
-      setErrorMsg("");
+      setErrorState(null);
       setPipelineStatus("");
     }
   };
@@ -500,14 +555,14 @@ export default function App() {
   const handleLoadSample = () => {
     setCode(SAMPLE_SNIPPETS[language] || SAMPLE_SNIPPETS["C++"]);
     setResult(null);
-    setErrorMsg("");
-    setPipelineStatus("");
+    setErrorState(null);
+    setPipelineStatus(`Loaded ${language} sample code. Click "Check Plag" or "Remove Plag".`);
   };
 
   const handleClearCode = () => {
     setCode("");
     setResult(null);
-    setErrorMsg("");
+    setErrorState(null);
     setPipelineStatus("");
   };
 
@@ -585,7 +640,7 @@ export default function App() {
     readerRef.current = null;
     activeRequestIdRef.current = null;
     setRunningAction(null);
-    setErrorMsg("");
+    setErrorState(null);
     setPipelineStatus("Operation cancelled.");
   };
 
@@ -601,7 +656,7 @@ export default function App() {
     activeRequestIdRef.current = requestId;
 
     setRunningAction(action);
-    setErrorMsg("");
+    setErrorState(null);
     if (action === "check" || action === "solve") {
       setResult(null);
     }
@@ -619,21 +674,7 @@ export default function App() {
       const contentType = response.headers.get("content-type") || "";
 
       if (!response.ok || !contentType.includes("text/event-stream")) {
-        const rawText = await response.text().catch(() => "");
-        let errData = {};
-        try {
-          errData = rawText ? JSON.parse(rawText) : {};
-        } catch {
-          errData = {};
-        }
-        if (response.status === 401 || response.status === 403) {
-          fetchSession();
-        }
-        const fallbackMsg =
-          response.status >= 500 && !errData.error
-            ? "Backend server error or Flask is not running on port 5000."
-            : `Request failed with status ${response.status}`;
-        throw new Error(errData.error || fallbackMsg);
+        throw await parseJsonErrorResponse(response);
       }
 
       const submittedCode = code;
@@ -658,7 +699,11 @@ export default function App() {
             cancelledByServer = true;
             setPipelineStatus(payload.message || "Operation cancelled.");
           } else if (payload.event === "error") {
-            throw new Error(payload.error || "Pipeline error occurred.");
+            throw new ApiError(
+              payload.code || "VERTEX_ERROR",
+              payload.error || "Pipeline error occurred.",
+              502
+            );
           } else if (payload.event === "complete") {
             completed = true;
             applyFinalResult(payload.result, submittedCode);
@@ -683,13 +728,13 @@ export default function App() {
       }
 
       if (!completed && !cancelledByServer) {
-        throw new Error("Stream ended before returning final result.");
+        throw new ApiError("STREAM_INTERRUPTED", "Stream ended before returning final result.", 502);
       }
     } catch (err) {
       if (err?.name === "AbortError") {
         setPipelineStatus("Operation cancelled.");
       } else {
-        setErrorMsg(err.message || "Failed to execute pipeline.");
+        handleApiFailure(err);
         setPipelineStatus("");
         fetchHealth(false);
       }
@@ -778,7 +823,7 @@ export default function App() {
 
   const handleUploadQuestionFile = (file) => {
     if (!file) return;
-    setErrorMsg("");
+    setErrorState(null);
 
     const lower = file.name.toLowerCase();
     const isText = file.type.startsWith("text/") || lower.endsWith(".txt") || lower.endsWith(".md");
@@ -813,16 +858,16 @@ export default function App() {
             question_attachment: attachment,
           }),
         });
-        const data = await resp.json();
         if (!resp.ok) {
-          throw new Error(data.error || "Failed to parse uploaded question file.");
+          throw await parseJsonErrorResponse(resp);
         }
+        const data = await resp.json();
         if (data.extracted_text) {
           setProblemStatement(data.extracted_text);
         }
         setPipelineStatus(`Parsed ${file.name} — ready for Check Plag or Solve Question.`);
       } catch (err) {
-        setErrorMsg(err.message || "Failed to parse uploaded question file.");
+        handleApiFailure(err);
         setPipelineStatus("");
       } finally {
         setExtractingQuestion(false);
@@ -873,7 +918,7 @@ export default function App() {
         user={authState.user}
         localDevMode={authState.local_dev_mode}
         activeView={activeView}
-        onChangeView={setActiveView}
+        onChangeView={navigateView}
         pendingRequestsCount={adminState?.stats?.pending_count || 0}
         onLogout={handleLogout}
         language={language}
@@ -894,18 +939,26 @@ export default function App() {
       />
 
       <main className="mx-auto w-full max-w-[1800px] flex-1 p-3 sm:p-4 space-y-3">
-        {errorMsg && (
+        {errorState && (
           <div className="flex items-start justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-950/40 px-4 py-3 text-xs text-rose-200">
             <div className="flex items-start gap-2.5">
               <AlertOctagon className="h-4 w-4 text-rose-400 shrink-0 mt-0.5" />
-              <div className="space-y-0.5">
-                <p className="font-semibold text-rose-100">Error</p>
-                <p>{errorMsg}</p>
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <p className="font-semibold text-rose-100">Request Error</p>
+                  <span className="rounded bg-rose-500/20 border border-rose-500/40 px-1.5 py-0.5 font-mono text-[10px] font-bold text-rose-200">
+                    {errorState.code}
+                  </span>
+                </div>
+                <p>{errorState.message}</p>
+                {errorState.hint && errorState.hint !== errorState.message && (
+                  <p className="text-[11px] text-rose-300/80">{errorState.hint}</p>
+                )}
               </div>
             </div>
             <button
               type="button"
-              onClick={() => setErrorMsg("")}
+              onClick={() => setErrorState(null)}
               className="rounded p-1 text-rose-300 hover:bg-rose-500/20 transition cursor-pointer"
             >
               <X className="h-3.5 w-3.5" />
@@ -913,17 +966,44 @@ export default function App() {
           </div>
         )}
 
-        {activeView === "admin" && authState.user?.role === "admin" ? (
-          <AdminPanel
-            adminState={adminState}
-            loading={adminLoading}
-            onRefresh={fetchAdminUsers}
-            onAddFriend={handleAddFriend}
-            onToggleStatus={handleToggleFriendStatus}
-            onUpdateLimit={handleUpdateFriendLimit}
-            onRemoveFriend={handleRemoveFriend}
-            onDismissRequest={handleDismissRequest}
-          />
+        {activeView === "admin" ? (
+          authState.user?.role === "admin" ? (
+            <AdminPanel
+              adminState={adminState}
+              loading={adminLoading}
+              onRefresh={fetchAdminUsers}
+              onAddFriend={handleAddFriend}
+              onToggleStatus={handleToggleFriendStatus}
+              onUpdateLimit={handleUpdateFriendLimit}
+              onRemoveFriend={handleRemoveFriend}
+              onDismissRequest={handleDismissRequest}
+            />
+          ) : (
+            <div className="mx-auto max-w-lg rounded-2xl border border-rose-500/35 bg-slate-900/85 p-6 text-center space-y-3">
+              <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-400">
+                <ShieldAlert className="h-6 w-6" />
+              </div>
+              <div className="space-y-1">
+                <span className="inline-block rounded bg-rose-500/20 border border-rose-500/40 px-2 py-0.5 font-mono text-[11px] font-bold text-rose-200">
+                  ADMIN_FORBIDDEN (403)
+                </span>
+                <h2 className="text-base font-bold text-white">
+                  Admin Access Required
+                </h2>
+                <p className="text-xs text-slate-400">
+                  The <code className="font-mono text-slate-200">/admin</code> page is restricted to the configured Admin Gmail account.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => navigateView("workspace")}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-slate-800 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-700 transition cursor-pointer"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                <span>Back to Rewriter</span>
+              </button>
+            </div>
+          )
         ) : (
           <>
             <CodePanes

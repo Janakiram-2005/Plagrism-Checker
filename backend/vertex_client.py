@@ -55,6 +55,14 @@ class VertexTruncationError(VertexClientError):
     """Raised when output hits MAX_TOKENS before finishing."""
 
 
+class VertexSafetyError(VertexClientError):
+    """Raised when Vertex AI blocks prompt or generation via safety/recitation filters."""
+
+
+class VertexAttachmentError(VertexClientError):
+    """Raised when an uploaded question attachment is malformed, unsupported, or oversized."""
+
+
 class CategoryScoresSchema(BaseModel):
     syntax_boilerplate: int = Field(
         ge=0,
@@ -384,10 +392,10 @@ def _build_contents_with_attachment(
     try:
         raw_bytes = base64.b64decode(b64_data, validate=True)
     except Exception as exc:
-        raise VertexClientError(f"Invalid uploaded question file encoding: {exc}") from exc
+        raise VertexAttachmentError(f"Invalid uploaded question file encoding: {exc}") from exc
 
     if len(raw_bytes) > MAX_ATTACHMENT_BYTES:
-        raise VertexClientError("Uploaded question file exceeds the 10 MB limit.")
+        raise VertexAttachmentError("Uploaded question file exceeds the 10 MB limit.")
 
     filename = str(question_attachment.get("filename") or "question").strip()
     mime_type = str(question_attachment.get("mime_type") or "").strip().lower()
@@ -417,7 +425,7 @@ def _build_contents_with_attachment(
             mime_type = "image/webp"
 
     if mime_type not in allowed_binary:
-        raise VertexClientError(
+        raise VertexAttachmentError(
             f"Unsupported question attachment type ({mime_type or filename}). Use .txt, .md, .pdf, .png, .jpg, or .webp."
         )
 
@@ -430,7 +438,7 @@ def _validate_response_finish_reason(response: Any) -> None:
     prompt_feedback = getattr(response, "prompt_feedback", None)
     block_reason = str(getattr(prompt_feedback, "block_reason", "") or "").upper()
     if block_reason and block_reason != "BLOCK_REASON_UNSPECIFIED":
-        raise VertexClientError(f"Vertex AI blocked the prompt ({block_reason}).")
+        raise VertexSafetyError(f"Vertex AI blocked the prompt ({block_reason}).")
 
     candidates = getattr(response, "candidates", None) or []
     if not candidates:
@@ -442,7 +450,7 @@ def _validate_response_finish_reason(response: Any) -> None:
             "Vertex AI output hit the token limit and was truncated before completing the full program."
         )
     if any(tag in finish_reason for tag in ("SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED", "SPII")):
-        raise VertexClientError(
+        raise VertexSafetyError(
             f"Vertex AI stopped generation due to policy filter ({finish_reason})."
         )
 
