@@ -1,0 +1,87 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    background-color: #020617;
+    color: #f1f5f9;
+  }
+
+  /* Custom sleek scrollbars for dark IDE layout */
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: #0f172a;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: #334155;
+    border-radius: 4px;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: #475569;
+  }
+}
+
+/* Monaco flagged line decorations */
+.cj-line-high {
+  background-color: rgba(244, 63, 94, 0.16) !important;
+  border-left: 3px solid #f43f5e !important;
+}
+
+.cj-line-medium {
+  background-color: rgba(245, 158, 11, 0.15) !important;
+  border-left: 3px solid #f59e0b !important;
+}
+
+.cj-glyph-high {
+  background-color: #f43f5e;
+  width: 6px !important;
+  margin-left: 4px;
+  border-radius: 9999px;
+}
+
+.cj-glyph-medium {
+  background-color: #f59e0b;
+  width: 6px !important;
+  margin-left: 4px;
+  border-radius: 9999px;
+}
+
+/* Range slider styling */
+input[type="range"].cj-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"].cj-slider::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 9999px;
+  background: #1e293b;
+  border: 1px solid #334155;
+}
+
+input[type="range"].cj-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  margin-top: -6px;
+  border-radius: 9999px;
+  background: #6366f1;
+  border: 2px solid #e0e7ff;
+  box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.25);
+  transition: transform 0.12s ease;
+}
+
+input[type="range"].cj-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.1);
+}

@@ -1,0 +1,33 @@
+# Secrets, credentials, and environment files
+vertex-api-key.json
+backend/vertex-api-key.json
+*service-account*.json
+.env
+.env.*
+!.env.example
+backend/.env
+
+# Python dependencies, virtual environments, and caches
+.venv/
+backend/.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Node dependencies and Vite build outputs
+node_modules/
+frontend/node_modules/
+dist/
+frontend/dist/
+frontend/.vite/
+
+# Logs, temporary files, and OS/editor artifacts
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
