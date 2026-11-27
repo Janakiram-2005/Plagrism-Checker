@@ -2,13 +2,17 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import TopBar from "./components/TopBar.jsx";
 import CodePanes from "./components/CodePanes.jsx";
 import AuditPanel from "./components/AuditPanel.jsx";
-import { AlertOctagon, X } from "lucide-react";
+import AuthGate from "./components/AuthGate.jsx";
+import AdminPanel from "./components/AdminPanel.jsx";
+import { AlertOctagon, X, Loader2 } from "lucide-react";
 
-const SAVED_RISK_STORAGE_KEY = "codejudge_saved_max_risk";
+const SAVED_RISK_STORAGE_KEY = "plagremover_saved_max_risk";
 
 function loadSavedThreshold() {
   try {
-    const raw = localStorage.getItem(SAVED_RISK_STORAGE_KEY);
+    const raw =
+      localStorage.getItem(SAVED_RISK_STORAGE_KEY) ||
+      localStorage.getItem("codejudge_saved_max_risk");
     if (raw !== null) {
       const parsed = Number(raw);
       if (Number.isFinite(parsed) && parsed >= 10 && parsed <= 60) {
@@ -16,7 +20,7 @@ function loadSavedThreshold() {
       }
     }
   } catch {
-    // Ignore storage access errors
+    // Ignore storage errors
   }
   return 30;
 }
@@ -89,7 +93,7 @@ def calculate_maximum_subarray_sum(input_numbers: List[int]) -> int:
     Raises:
         ValueError: If input_numbers is empty or not a list.
     """
-    # Step 1: Defensive validation rare in timed contests
+    # Step 1: Defensive validation
     if not isinstance(input_numbers, list) or len(input_numbers) == 0:
         raise ValueError("Input list must be a non-empty list of integers.")
 
@@ -123,8 +127,6 @@ if __name__ == "__main__":
 public class Main {
     /**
      * Computes the maximum contiguous subarray sum using Kadane's Algorithm.
-     * @param inputNumbers Input array of integers
-     * @return Maximum subarray sum
      */
     public static long calculateMaximumSubarraySum(int[] inputNumbers) {
         // Step 1: Defensive validation
@@ -235,6 +237,22 @@ int main(void) {
 };
 
 export default function App() {
+  const [authLoading, setAuthLoading] = useState(true);
+  const [authState, setAuthState] = useState({
+    auth_required: true,
+    local_dev_mode: false,
+    google_client_id: "",
+    user: null,
+  });
+  const [authError, setAuthError] = useState("");
+  const [deniedInfo, setDeniedInfo] = useState(null);
+  const [requestingAccess, setRequestingAccess] = useState(false);
+  const [requestSentMsg, setRequestSentMsg] = useState("");
+
+  const [activeView, setActiveView] = useState("workspace");
+  const [adminState, setAdminState] = useState(null);
+  const [adminLoading, setAdminLoading] = useState(false);
+
   const [language, setLanguage] = useState("C++");
   const [code, setCode] = useState(SAMPLE_SNIPPETS["C++"]);
   const [problemStatement, setProblemStatement] = useState("");
@@ -261,10 +279,42 @@ export default function App() {
   const [inspectTarget, setInspectTarget] = useState("original");
   const [jumpRequest, setJumpRequest] = useState(null);
 
+  const fetchSession = useCallback(async () => {
+    try {
+      const res = await fetch("/api/auth/session", { credentials: "include" });
+      if (!res.ok) throw new Error("Session check failed");
+      const data = await res.json();
+      setAuthState(data);
+    } catch {
+      // Keep current authState if server offline
+    } finally {
+      setAuthLoading(false);
+    }
+  }, []);
+
+  const fetchAdminUsers = useCallback(async () => {
+    setAdminLoading(true);
+    try {
+      const res = await fetch("/api/admin/users", { credentials: "include" });
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({}));
+        throw new Error(d.error || "Failed to load admin allowlist");
+      }
+      const data = await res.json();
+      setAdminState(data);
+    } catch (err) {
+      setErrorMsg(err.message);
+    } finally {
+      setAdminLoading(false);
+    }
+  }, []);
+
   const fetchHealth = useCallback(async (probe = false) => {
     setHealthChecking(true);
     try {
-      const res = await fetch(probe ? "/api/health?probe=1" : "/api/health");
+      const res = await fetch(probe ? "/api/health?probe=1" : "/api/health", {
+        credentials: "include",
+      });
       if (!res.ok) throw new Error("Health endpoint returned error");
       const data = await res.json();
       setHealth(data);
@@ -284,10 +334,155 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    fetchHealth();
-    const timer = setInterval(fetchHealth, 6000);
+    fetchSession();
+    fetchHealth(false);
+    const timer = setInterval(() => fetchHealth(false), 12000);
     return () => clearInterval(timer);
-  }, [fetchHealth]);
+  }, [fetchSession, fetchHealth]);
+
+  useEffect(() => {
+    if (authState.user?.role === "admin") {
+      fetchAdminUsers();
+    }
+  }, [authState.user, fetchAdminUsers]);
+
+  const handleGoogleCredential = useCallback(async (idToken) => {
+    setAuthError("");
+    setRequestSentMsg("");
+    setDeniedInfo(null);
+    try {
+      const res = await fetch("/api/auth/google", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ id_token: idToken }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (res.status === 403 && data.code === "ACCESS_DENIED") {
+          setDeniedInfo({ ...data, id_token: idToken });
+        } else {
+          setAuthError(data.error || "Google Sign-In failed.");
+        }
+        return;
+      }
+      setAuthState((prev) => ({ ...prev, user: data.user }));
+      setDeniedInfo(null);
+    } catch {
+      setAuthError("Unable to reach authentication server.");
+    }
+  }, []);
+
+  const handleRequestAccess = async (idToken, note) => {
+    setRequestingAccess(true);
+    setAuthError("");
+    try {
+      const res = await fetch("/api/auth/request-access", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id_token: idToken, note }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Failed to send request.");
+      setRequestSentMsg(
+        `Request submitted for ${data.email}. Once approved by the admin, sign in again.`
+      );
+      setDeniedInfo((prev) =>
+        prev ? { ...prev, can_request_access: false, access_status: "pending" } : prev
+      );
+    } catch (err) {
+      setAuthError(err.message);
+    } finally {
+      setRequestingAccess(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    await fetch("/api/auth/logout", { method: "POST", credentials: "include" }).catch(() => {});
+    setAuthState((prev) => ({ ...prev, user: null }));
+    setAdminState(null);
+    setActiveView("workspace");
+    setResult(null);
+  };
+
+  const handleAddFriend = async (payload) => {
+    setErrorMsg("");
+    try {
+      const res = await fetch("/api/admin/users", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to add friend.");
+      setAdminState(data.state);
+      return true;
+    } catch (err) {
+      setErrorMsg(err.message);
+      return false;
+    }
+  };
+
+  const handleToggleFriendStatus = async (email, status) => {
+    try {
+      const res = await fetch(`/api/admin/users/${encodeURIComponent(email)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ status }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to update status.");
+      setAdminState(data.state);
+    } catch (err) {
+      setErrorMsg(err.message);
+    }
+  };
+
+  const handleUpdateFriendLimit = async (email, daily_limit) => {
+    try {
+      const res = await fetch(`/api/admin/users/${encodeURIComponent(email)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ daily_limit }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to update limit.");
+      setAdminState(data.state);
+    } catch (err) {
+      setErrorMsg(err.message);
+    }
+  };
+
+  const handleRemoveFriend = async (email) => {
+    try {
+      const res = await fetch(`/api/admin/users/${encodeURIComponent(email)}`, {
+        method: "DELETE",
+        credentials: "include",
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to remove friend.");
+      setAdminState(data.state);
+    } catch (err) {
+      setErrorMsg(err.message);
+    }
+  };
+
+  const handleDismissRequest = async (email) => {
+    try {
+      const res = await fetch(`/api/admin/requests/${encodeURIComponent(email)}`, {
+        method: "DELETE",
+        credentials: "include",
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to dismiss request.");
+      setAdminState(data.state);
+    } catch (err) {
+      setErrorMsg(err.message);
+    }
+  };
 
   const handleLanguageChange = (nextLang) => {
     const isUsingAnySample = Object.values(SAMPLE_SNIPPETS).some(
@@ -335,16 +530,16 @@ export default function App() {
     } else if (finalResult.audited_only) {
       if (finalResult.needs_regeneration) {
         setPipelineStatus(
-          `Audit complete: ${finalResult.original.hybrid_score}% (> ${finalResult.threshold}% threshold). Ready to Regenerate Clean.`
+          `Scan complete: ${finalResult.original.hybrid_score}% (> ${finalResult.threshold}% threshold). Ready to Remove Plag.`
         );
       } else {
         setPipelineStatus(
-          `Audit complete: ${finalResult.original.hybrid_score}% (<= ${finalResult.threshold}% threshold — Already Clean).`
+          `Scan complete: ${finalResult.original.hybrid_score}% (<= ${finalResult.threshold}% threshold — Already Clean).`
         );
       }
     } else if (!finalResult.needs_regeneration) {
       setPipelineStatus(
-        `Original code passed at ${finalResult.original.hybrid_score}% (<= ${finalResult.threshold}% threshold).`
+        `Source code passed at ${finalResult.original.hybrid_score}% (<= ${finalResult.threshold}% threshold).`
       );
     } else if (finalResult.passed) {
       setPipelineStatus(
@@ -352,16 +547,17 @@ export default function App() {
       );
     } else {
       setPipelineStatus(
-        `Completed ${finalResult.attempts?.length || 3} attempts — selected best verified candidate (${finalResult.best_attempt.hybrid_score}%).`
+        `Completed ${finalResult.attempts?.length || 3} attempts — selected best verified rewrite (${finalResult.best_attempt.hybrid_score}%).`
       );
     }
+    fetchSession();
   };
 
   const handleSaveThreshold = () => {
     try {
       localStorage.setItem(SAVED_RISK_STORAGE_KEY, String(threshold));
     } catch {
-      // Ignore storage access errors
+      // Ignore storage errors
     }
     setSavedThreshold(threshold);
     setRiskJustSaved(true);
@@ -375,6 +571,7 @@ export default function App() {
       fetch("/api/cancel", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        credentials: "include",
         body: JSON.stringify({ request_id: reqId }),
       }).catch(() => {});
     }
@@ -389,7 +586,7 @@ export default function App() {
     activeRequestIdRef.current = null;
     setRunningAction(null);
     setErrorMsg("");
-    setPipelineStatus("Operation cancelled by judge.");
+    setPipelineStatus("Operation cancelled.");
   };
 
   const runStreamPipeline = async (action, endpoint, requestBody, requireCode = true) => {
@@ -408,12 +605,13 @@ export default function App() {
     if (action === "check" || action === "solve") {
       setResult(null);
     }
-    setPipelineStatus("Connecting to local CodeJudge pipeline...");
+    setPipelineStatus("Connecting to PlagRemover pipeline...");
 
     try {
       const response = await fetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        credentials: "include",
         body: JSON.stringify({ ...requestBody, request_id: requestId }),
         signal: controller.signal,
       });
@@ -428,9 +626,12 @@ export default function App() {
         } catch {
           errData = {};
         }
+        if (response.status === 401 || response.status === 403) {
+          fetchSession();
+        }
         const fallbackMsg =
           response.status >= 500 && !errData.error
-            ? "Backend server error or Flask is not running on port 5000 (start with: cd backend; .venv\\Scripts\\python.exe app.py)."
+            ? "Backend server error or Flask is not running on port 5000."
             : `Request failed with status ${response.status}`;
         throw new Error(errData.error || fallbackMsg);
       }
@@ -455,7 +656,7 @@ export default function App() {
             setPipelineStatus(payload.message);
           } else if (payload.event === "cancelled") {
             cancelledByServer = true;
-            setPipelineStatus(payload.message || "Operation cancelled by judge.");
+            setPipelineStatus(payload.message || "Operation cancelled.");
           } else if (payload.event === "error") {
             throw new Error(payload.error || "Pipeline error occurred.");
           } else if (payload.event === "complete") {
@@ -486,11 +687,11 @@ export default function App() {
       }
     } catch (err) {
       if (err?.name === "AbortError") {
-        setPipelineStatus("Operation cancelled by judge.");
+        setPipelineStatus("Operation cancelled.");
       } else {
         setErrorMsg(err.message || "Failed to execute pipeline.");
         setPipelineStatus("");
-        fetchHealth();
+        fetchHealth(false);
       }
     } finally {
       abortControllerRef.current = null;
@@ -606,6 +807,7 @@ export default function App() {
         const resp = await fetch("/api/extract-question", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
+          credentials: "include",
           body: JSON.stringify({
             problem_statement: problemStatement,
             question_attachment: attachment,
@@ -618,7 +820,7 @@ export default function App() {
         if (data.extracted_text) {
           setProblemStatement(data.extracted_text);
         }
-        setPipelineStatus(`Parsed ${file.name} — ready to Check Code or Solve Question.`);
+        setPipelineStatus(`Parsed ${file.name} — ready for Check Plag or Solve Question.`);
       } catch (err) {
         setErrorMsg(err.message || "Failed to parse uploaded question file.");
         setPipelineStatus("");
@@ -634,21 +836,33 @@ export default function App() {
     }
   };
 
-  const handleRemoveQuestionFile = () => {
-    setQuestionAttachment(null);
-  };
+  if (authLoading) {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-300 flex items-center justify-center gap-2 text-xs">
+        <Loader2 className="h-4 w-4 animate-spin text-emerald-400" />
+        <span>Loading PlagRemover AI...</span>
+      </div>
+    );
+  }
 
-  const handleSelectAttempt = (attemptNum) => {
-    setSelectedAttemptNumber(attemptNum);
-  };
-
-  const handleInspectOriginal = () => {
-    setInspectTarget("original");
-  };
-
-  const handleJumpToLine = (line) => {
-    setJumpRequest({ line, nonce: Date.now() });
-  };
+  if (authState.auth_required && !authState.user) {
+    return (
+      <AuthGate
+        googleClientId={authState.google_client_id}
+        authError={authError}
+        deniedInfo={deniedInfo}
+        onGoogleCredential={handleGoogleCredential}
+        onRequestAccess={handleRequestAccess}
+        onResetDenied={() => {
+          setDeniedInfo(null);
+          setAuthError("");
+          setRequestSentMsg("");
+        }}
+        requestingAccess={requestingAccess}
+        requestSentMsg={requestSentMsg}
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-950 text-slate-100">
@@ -656,6 +870,12 @@ export default function App() {
         health={health}
         healthChecking={healthChecking}
         onRefreshHealth={() => fetchHealth(true)}
+        user={authState.user}
+        localDevMode={authState.local_dev_mode}
+        activeView={activeView}
+        onChangeView={setActiveView}
+        pendingRequestsCount={adminState?.stats?.pending_count || 0}
+        onLogout={handleLogout}
         language={language}
         onLanguageChange={handleLanguageChange}
         threshold={threshold}
@@ -679,7 +899,7 @@ export default function App() {
             <div className="flex items-start gap-2.5">
               <AlertOctagon className="h-4 w-4 text-rose-400 shrink-0 mt-0.5" />
               <div className="space-y-0.5">
-                <p className="font-semibold text-rose-100">Audit Error</p>
+                <p className="font-semibold text-rose-100">Error</p>
                 <p>{errorMsg}</p>
               </div>
             </div>
@@ -693,36 +913,51 @@ export default function App() {
           </div>
         )}
 
-        <CodePanes
-          code={code}
-          auditedCode={auditedCode}
-          onCodeChange={setCode}
-          language={language}
-          problemStatement={problemStatement}
-          onProblemStatementChange={setProblemStatement}
-          questionAttachment={questionAttachment}
-          extractingQuestion={extractingQuestion}
-          onUploadQuestionFile={handleUploadQuestionFile}
-          onRemoveQuestionFile={handleRemoveQuestionFile}
-          onLoadSample={handleLoadSample}
-          onClearCode={handleClearCode}
-          result={result}
-          selectedAttemptNumber={selectedAttemptNumber}
-          onSelectAttempt={handleSelectAttempt}
-          onInspectOriginal={handleInspectOriginal}
-          inspectTarget={inspectTarget}
-          jumpRequest={jumpRequest}
-          runningAction={runningAction}
-          onRetryBetter={handleRetryBetter}
-        />
+        {activeView === "admin" && authState.user?.role === "admin" ? (
+          <AdminPanel
+            adminState={adminState}
+            loading={adminLoading}
+            onRefresh={fetchAdminUsers}
+            onAddFriend={handleAddFriend}
+            onToggleStatus={handleToggleFriendStatus}
+            onUpdateLimit={handleUpdateFriendLimit}
+            onRemoveFriend={handleRemoveFriend}
+            onDismissRequest={handleDismissRequest}
+          />
+        ) : (
+          <>
+            <CodePanes
+              code={code}
+              auditedCode={auditedCode}
+              onCodeChange={setCode}
+              language={language}
+              problemStatement={problemStatement}
+              onProblemStatementChange={setProblemStatement}
+              questionAttachment={questionAttachment}
+              extractingQuestion={extractingQuestion}
+              onUploadQuestionFile={handleUploadQuestionFile}
+              onRemoveQuestionFile={() => setQuestionAttachment(null)}
+              onLoadSample={handleLoadSample}
+              onClearCode={handleClearCode}
+              result={result}
+              selectedAttemptNumber={selectedAttemptNumber}
+              onSelectAttempt={setSelectedAttemptNumber}
+              onInspectOriginal={() => setInspectTarget("original")}
+              inspectTarget={inspectTarget}
+              jumpRequest={jumpRequest}
+              runningAction={runningAction}
+              onRetryBetter={handleRetryBetter}
+            />
 
-        <AuditPanel
-          result={result}
-          inspectTarget={inspectTarget}
-          onInspectTargetChange={setInspectTarget}
-          selectedAttemptNumber={selectedAttemptNumber}
-          onJumpToLine={handleJumpToLine}
-        />
+            <AuditPanel
+              result={result}
+              inspectTarget={inspectTarget}
+              onInspectTargetChange={setInspectTarget}
+              selectedAttemptNumber={selectedAttemptNumber}
+              onJumpToLine={(line) => setJumpRequest({ line, nonce: Date.now() })}
+            />
+          </>
+        )}
       </main>
     </div>
   );

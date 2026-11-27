@@ -1,0 +1,11 @@
+.git
+.gitignore
+backend/.venv
+backend/__pycache__
+backend/data
+backend/vertex-api-key.json
+backend/.env
+frontend/node_modules
+frontend/dist
+frontend/.vite
+*.log

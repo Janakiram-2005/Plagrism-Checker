@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import Editor from "@monaco-editor/react";
+import Editor, { DiffEditor } from "@monaco-editor/react";
 import {
   ChevronDown,
   ChevronRight,
@@ -19,6 +19,8 @@ import {
   ShieldCheck,
   AlertTriangle,
   RotateCcw,
+  GitCompare,
+  Columns2,
 } from "lucide-react";
 
 const MONACO_LANGUAGE_MAP = {
@@ -79,6 +81,7 @@ export default function CodePanes({
 }) {
   const [showProblem, setShowProblem] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [diffMode, setDiffMode] = useState(false);
 
   const leftEditorRef = useRef(null);
   const monacoRef = useRef(null);
@@ -100,7 +103,14 @@ export default function CodePanes({
   const threshold = result?.threshold ?? 30;
   const hasQuestionContext = Boolean(problemStatement.trim() || questionAttachment);
 
-  // Apply Monaco line decorations for flagged_lines on the Left Editor
+  const canDiff = Boolean(result && !isQuestionSolveMode && !auditedOnly && needsRegen && activeAttempt?.code);
+
+  useEffect(() => {
+    if (!canDiff && diffMode) {
+      setDiffMode(false);
+    }
+  }, [canDiff, diffMode]);
+
   useEffect(() => {
     const editor = leftEditorRef.current;
     const monaco = monacoRef.current;
@@ -141,10 +151,10 @@ export default function CodePanes({
     }
   }, [flaggedLines, code, auditedCode, result, isQuestionSolveMode]);
 
-  // Jump & focus Left Monaco Editor when judge clicks a Flagged Line in AuditPanel
   useEffect(() => {
     const editor = leftEditorRef.current;
     if (!editor || !jumpRequest?.line) return;
+    if (diffMode) setDiffMode(false);
     const model = editor.getModel();
     const maxLine = model ? model.getLineCount() : jumpRequest.line;
     const targetLine = Math.max(1, Math.min(maxLine, jumpRequest.line));
@@ -152,7 +162,7 @@ export default function CodePanes({
     editor.revealLineInCenter(targetLine);
     editor.setPosition({ lineNumber: targetLine, column: 1 });
     editor.focus();
-  }, [jumpRequest]);
+  }, [jumpRequest, diffMode]);
 
   const handleLeftMount = (editor, monaco) => {
     leftEditorRef.current = editor;
@@ -170,12 +180,12 @@ export default function CodePanes({
   };
 
   const rightCode = !result
-    ? '// Click "Check Code" to run the strict AI audit, "Regenerate Clean" to rewrite with logic verification, or upload/paste a Question and click "Solve Question".'
+    ? '// Click "Check Plag" to inspect AI risk, "Remove Plag" to generate a clean human rewrite, or attach/paste a Question and click "Solve Question".'
     : isQuestionSolveMode
     ? activeAttempt?.code || ""
     : auditedOnly
     ? needsRegen
-      ? `// Student code scored ${originalScore}% (> ${threshold}% threshold).\n// Click "Regenerate Clean" in the top bar to generate a plagiarism-free human-idiomatic version.`
+      ? `// Source code scored ${originalScore}% (> ${threshold}% threshold).\n// Click "Remove Plag" in the top bar to generate a plagiarism-free compact rewrite.`
       : code
     : !needsRegen
     ? code
@@ -190,7 +200,7 @@ export default function CodePanes({
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
     } catch {
-      // Clipboard write may be blocked in restricted browser contexts
+      // Clipboard write may be restricted
     }
   };
 
@@ -198,15 +208,73 @@ export default function CodePanes({
   const sampleRun = verification?.sample_run;
   const equivRun = verification?.equivalence;
 
+  if (diffMode && canDiff) {
+    return (
+      <section className="flex flex-col rounded-xl border border-slate-800 bg-slate-900/75 overflow-hidden shadow-sm min-h-[450px] lg:h-[54vh]">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900 px-3.5 py-2.5">
+          <div className="flex items-center gap-2.5">
+            <GitCompare className="h-4 w-4 text-emerald-400" />
+            <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
+              Diff Comparison — Source Code ({originalScore}%) vs Try {activeAttempt.attempt_number} ({activeAttempt.hybrid_score}%)
+            </h2>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setDiffMode(false)}
+              className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700 transition cursor-pointer"
+            >
+              <Columns2 className="h-3.5 w-3.5 text-cyan-400" />
+              <span>Split View</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleCopy}
+              className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-800 transition cursor-pointer"
+            >
+              {copied ? (
+                <>
+                  <Check className="h-3.5 w-3.5 text-emerald-400" />
+                  <span className="text-emerald-300">Copied</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="h-3.5 w-3.5 text-slate-400" />
+                  <span>Copy Clean</span>
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+
+        <div className="flex-1 min-h-[340px]">
+          <DiffEditor
+            height="100%"
+            theme="vs-dark"
+            language={monacoLang}
+            original={code}
+            modified={rightCode}
+            options={{
+              ...EDITOR_OPTIONS,
+              readOnly: true,
+              renderSideBySide: true,
+            }}
+          />
+        </div>
+      </section>
+    );
+  }
+
   return (
     <section className="grid grid-cols-1 lg:grid-cols-2 gap-3 min-h-[430px] lg:h-[52vh]">
-      {/* LEFT PANE: Student Submission & Question Upload */}
+      {/* LEFT PANE: Source Code & Question Upload */}
       <div className="flex flex-col rounded-xl border border-slate-800 bg-slate-900/70 overflow-hidden shadow-sm">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900 px-3.5 py-2.5">
           <div className="flex items-center gap-2">
-            <FileCode2 className="h-4 w-4 text-sky-400" />
+            <FileCode2 className="h-4 w-4 text-cyan-400" />
             <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
-              Student Submission
+              Source Code
             </h2>
             {typeof originalScore === "number" && (
               <span
@@ -215,7 +283,7 @@ export default function CodePanes({
                   threshold
                 )}`}
               >
-                Risk: {originalScore}%
+                AI Risk: {originalScore}%
               </span>
             )}
           </div>
@@ -254,7 +322,7 @@ export default function CodePanes({
               onClick={() => fileInputRef.current?.click()}
               disabled={extractingQuestion}
               className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800/80 px-2 py-1 text-[11px] font-medium text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-50 transition cursor-pointer"
-              title="Upload question (.txt, .md, .pdf, or screenshot)"
+              title="Upload question (.txt, .md, .pdf, or image)"
             >
               {extractingQuestion ? (
                 <Loader2 className="h-3 w-3 animate-spin text-emerald-400" />
@@ -268,9 +336,9 @@ export default function CodePanes({
               type="button"
               onClick={onLoadSample}
               className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800/80 px-2 py-1 text-[11px] font-medium text-slate-300 hover:bg-slate-800 hover:text-white transition cursor-pointer"
-              title="Load sample AI-style submission for testing"
+              title="Load sample AI-generated code"
             >
-              <FlaskConical className="h-3 w-3 text-indigo-400" />
+              <FlaskConical className="h-3 w-3 text-violet-400" />
               <span>Sample</span>
             </button>
 
@@ -278,19 +346,19 @@ export default function CodePanes({
               type="button"
               onClick={onClearCode}
               className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800/80 px-2 py-1 text-[11px] font-medium text-slate-400 hover:bg-slate-800 hover:text-rose-300 transition cursor-pointer"
-              title="Clear student code"
+              title="Clear editor"
             >
               <Trash2 className="h-3 w-3" />
             </button>
           </div>
         </div>
 
-        {/* Collapsible Question Statement & File Upload Drawer */}
+        {/* Collapsible Question / Prompt Drawer */}
         {showProblem && (
           <div className="border-b border-slate-800 bg-slate-950/60 p-2.5 space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <label className="text-[11px] font-medium text-slate-400">
-                Problem Statement (locks topic invariants or powers Solve Question)
+                Problem / Question Prompt (prevents topic drift or powers Solve Question)
               </label>
               <div className="flex items-center gap-2">
                 {questionAttachment && (
@@ -303,7 +371,7 @@ export default function CodePanes({
                       type="button"
                       onClick={onRemoveQuestionFile}
                       className="rounded-full hover:bg-white/10 p-0.5 cursor-pointer"
-                      title="Remove uploaded question file"
+                      title="Remove uploaded file"
                     >
                       <X className="h-3 w-3" />
                     </button>
@@ -321,9 +389,7 @@ export default function CodePanes({
                     <Upload className="h-3 w-3 text-emerald-400" />
                   )}
                   <span>
-                    {extractingQuestion
-                      ? "Extracting..."
-                      : "Attach .txt / .pdf / image"}
+                    {extractingQuestion ? "Extracting..." : "Attach .txt / .pdf / image"}
                   </span>
                 </button>
               </div>
@@ -332,8 +398,8 @@ export default function CodePanes({
               rows={3}
               value={problemStatement}
               onChange={(e) => onProblemStatementChange(e.target.value)}
-              placeholder="Paste problem prompt, constraints, sample I/O, or attach a question PDF/image above..."
-              className="w-full resize-y rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 text-xs text-slate-200 placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
+              placeholder="Paste problem prompt, constraints, sample I/O, or attach a question file..."
+              className="w-full resize-y rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 text-xs text-slate-200 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
             />
           </div>
         )}
@@ -351,18 +417,15 @@ export default function CodePanes({
         </div>
       </div>
 
-      {/* RIGHT PANE: Plagiarism-Free Teaching / Synthesized Code */}
+      {/* RIGHT PANE: Plag-Free Rewritten Code */}
       <div className="flex flex-col rounded-xl border border-slate-800 bg-slate-900/70 overflow-hidden shadow-sm">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900 px-3.5 py-2.5">
           <div className="flex flex-wrap items-center gap-2">
             <Sparkles className="h-4 w-4 text-emerald-400" />
             <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
-              {isQuestionSolveMode
-                ? "Question Reference Solution"
-                : "Plagiarism-Free Teaching Code"}
+              {isQuestionSolveMode ? "Question Solution" : "Plag-Free Rewritten Code"}
             </h2>
 
-            {/* Score Badge */}
             {result && isQuestionSolveMode && activeAttempt && (
               <span
                 className={`rounded-full border px-2.5 py-0.5 font-mono text-[11px] font-semibold ${getScoreBadgeClasses(
@@ -390,39 +453,37 @@ export default function CodePanes({
               </span>
             )}
 
-            {/* Result Badge */}
             {result && !auditedOnly && needsRegen && (
               result.passed ? (
                 <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-300">
                   <CheckCircle2 className="h-3 w-3" />
-                  Passed on Try {result.passed_attempt}/{Math.max(3, attempts.length)}
+                  Passed Try {result.passed_attempt}/{Math.max(3, attempts.length)}
                 </span>
               ) : (
                 <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-amber-300">
                   <AlertCircle className="h-3 w-3" />
-                  Best of {attempts.length} Attempts
+                  Best of {attempts.length}
                 </span>
               )
             )}
 
-            {/* Logic / Sample Verification Badge */}
             {result && !auditedOnly && verification && (
               verification.logic_ok ? (
                 <span
                   className="inline-flex items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-300"
                   title={
                     sampleRun?.executed
-                      ? `Compiled & passed ${sampleRun.passed_count}/${sampleRun.total_count} sample tests`
+                      ? `Passed ${sampleRun.passed_count}/${sampleRun.total_count} sample tests`
                       : equivRun?.checked
-                      ? `Executed & matched ${equivRun.passed_count}/${equivRun.total_count} equivalence inputs`
-                      : "Passed completeness & topic-alignment contract checks"
+                      ? `Matched ${equivRun.passed_count}/${equivRun.total_count} equivalence tests`
+                      : "Passed completeness & topic lock"
                   }
                 >
                   <ShieldCheck className="h-3 w-3" />
                   {sampleRun?.executed && sampleRun.total_count > 0
                     ? `Samples ${sampleRun.passed_count}/${sampleRun.total_count}`
                     : equivRun?.checked
-                    ? `I/O Verified (${equivRun.passed_count}/${equivRun.total_count})`
+                    ? `I/O ${equivRun.passed_count}/${equivRun.total_count}`
                     : "Topic Locked"}
                 </span>
               ) : (
@@ -439,7 +500,7 @@ export default function CodePanes({
             {result && auditedOnly && needsRegen && (
               <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-amber-300">
                 <AlertCircle className="h-3 w-3" />
-                Needs Regeneration
+                Ready to Rewrite
               </span>
             )}
 
@@ -452,22 +513,32 @@ export default function CodePanes({
           </div>
 
           <div className="flex items-center gap-1.5">
+            {canDiff && (
+              <button
+                type="button"
+                onClick={() => setDiffMode(true)}
+                className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800/80 px-2 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-800 hover:text-cyan-300 transition cursor-pointer"
+                title="Compare Source vs Clean Code side-by-side"
+              >
+                <GitCompare className="h-3.5 w-3.5 text-cyan-400" />
+                <span>Diff</span>
+              </button>
+            )}
+
             {result && !auditedOnly && needsRegen && (
               <button
                 type="button"
                 onClick={onRetryBetter}
                 disabled={Boolean(runningAction)}
-                title="Generate up to 3 new refined versions targeting an even lower AI risk and cleaner human idioms"
-                className="inline-flex items-center gap-1.5 rounded-md border border-indigo-500/45 bg-indigo-500/15 px-2.5 py-1 text-[11px] font-semibold text-indigo-200 hover:bg-indigo-500/25 disabled:opacity-45 disabled:cursor-not-allowed transition cursor-pointer"
+                title="Run another round targeting even lower AI risk and cleaner idioms"
+                className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/45 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-45 disabled:cursor-not-allowed transition cursor-pointer"
               >
                 {runningAction === "retry" ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-300" />
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-300" />
                 ) : (
-                  <RotateCcw className="h-3.5 w-3.5 text-indigo-300" />
+                  <RotateCcw className="h-3.5 w-3.5 text-emerald-300" />
                 )}
-                <span>
-                  {runningAction === "retry" ? "Retrying..." : "Retry Better"}
-                </span>
+                <span>{runningAction === "retry" ? "Retrying..." : "Retry Better"}</span>
               </button>
             )}
 
@@ -501,10 +572,9 @@ export default function CodePanes({
                 onClick={onInspectOriginal}
                 className={`rounded-md px-2 py-1 font-mono font-medium border transition cursor-pointer ${
                   inspectTarget === "original"
-                    ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
+                    ? "border-cyan-500/50 bg-cyan-500/15 text-cyan-200"
                     : "border-slate-800 bg-slate-900 text-slate-400 hover:text-slate-200"
                 }`}
-                title="Inspect Original Submission forensic audit below"
               >
                 Original: {originalScore}%
               </button>
@@ -527,10 +597,10 @@ export default function CodePanes({
                     onClick={() => onSelectAttempt(attempt.attempt_number)}
                     className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-mono font-semibold border transition cursor-pointer ${
                       isSelected
-                        ? "border-indigo-500/60 bg-indigo-500/20 text-indigo-200 shadow-sm"
+                        ? "border-emerald-500/60 bg-emerald-500/20 text-emerald-200 shadow-sm"
                         : "border-slate-800 bg-slate-900 text-slate-300 hover:border-slate-700 hover:text-white"
                     }`}
-                    title={`Attempt ${attempt.attempt_number} · AI: ${attempt.ai_score}% · Style: ${attempt.style_score}% · Struct Sim: ${attempt.structural_similarity}% (Max Prior: ${attempt.max_similarity ?? attempt.structural_similarity}%)`}
+                    title={`Try ${attempt.attempt_number} · AI: ${attempt.ai_score}% · Style: ${attempt.style_score}% · Struct Sim: ${attempt.structural_similarity}%`}
                   >
                     <span>
                       Try {attempt.attempt_number}: {attempt.hybrid_score}%
@@ -563,30 +633,26 @@ export default function CodePanes({
           </div>
         )}
 
-        {/* Pending Regeneration Banner when Check Code exceeded threshold */}
         {result && auditedOnly && needsRegen && (
           <div className="flex items-center justify-between gap-3 border-b border-amber-500/25 bg-amber-950/25 px-4 py-2.5 text-xs text-amber-200">
             <div className="flex items-center gap-2">
               <AlertCircle className="h-4 w-4 text-amber-400 shrink-0" />
               <span>
-                <strong>Audit Flagged ({originalScore}% &gt; {threshold}%):</strong>{" "}
-                Click <strong>Regenerate Clean</strong> to produce a verified
-                plagiarism-free teaching version.
+                <strong>Flagged ({originalScore}% &gt; {threshold}%):</strong> Click{" "}
+                <strong>Remove Plag</strong> to generate a compact, plagiarism-free rewrite.
               </span>
             </div>
           </div>
         )}
 
-        {/* Already Clean Banner when Original Passed <= Threshold */}
         {result && !needsRegen && (
           <div className="flex items-center justify-between gap-3 border-b border-emerald-500/25 bg-emerald-950/30 px-4 py-2.5 text-xs text-emerald-200">
             <div className="flex items-center gap-2">
               <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
               <span>
-                <strong>Already Clean:</strong> Student submission scored{" "}
-                <span className="font-mono font-bold">{originalScore}%</span> (at or
-                below your <span className="font-mono font-bold">{threshold}%</span>{" "}
-                threshold). No rewriting required.
+                <strong>Already Clean:</strong> Source code scored{" "}
+                <span className="font-mono font-bold">{originalScore}%</span> (within{" "}
+                <span className="font-mono font-bold">{threshold}%</span> limit).
               </span>
             </div>
           </div>

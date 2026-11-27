@@ -6,6 +6,7 @@ backend/vertex-api-key.json
 .env.*
 !.env.example
 backend/.env
+backend/data/
 
 # Python dependencies, virtual environments, and caches
 .venv/

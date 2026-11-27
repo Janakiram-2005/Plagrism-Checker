@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from typing import Any, Literal
 
+import google.auth
 from dotenv import load_dotenv
 from google import genai
 from google.genai import errors as genai_errors
@@ -26,7 +27,7 @@ CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
 DEFAULT_LOCATION = "us-central1"
 GLOBAL_LOCATION = "global"
 DEFAULT_MODEL = "gemini-4-hydrogen"
-MAX_OUTPUT_TOKENS = 32768
+MAX_OUTPUT_TOKENS = 65536
 MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
 
 
@@ -48,6 +49,10 @@ class VertexQuotaError(VertexClientError):
 
 class VertexModelError(VertexClientError):
     """Raised when the requested Vertex AI model or region is unavailable (404 NOT_FOUND)."""
+
+
+class VertexTruncationError(VertexClientError):
+    """Raised when output hits MAX_TOKENS before finishing."""
 
 
 class CategoryScoresSchema(BaseModel):
@@ -91,12 +96,7 @@ class AuditResultSchema(BaseModel):
         description="Specific 1-based lines exhibiting AI plagiarism tells.",
     )
     mistakes_summary: str = Field(
-        description="Concise forensic summary of AI tells, unnatural patterns, or why the submission reads as human.",
-    )
-    viva_questions: list[str] = Field(
-        min_length=2,
-        max_length=3,
-        description="2-3 pointed oral verification questions targeting tricky lines or invariants in the code.",
+        description="Concise forensic summary of AI tells, unnatural patterns, or why the code reads as human.",
     )
     preserves_topic: bool = Field(
         default=True,
@@ -115,7 +115,7 @@ class CleanCodeResultSchema(BaseModel):
     why_it_changed: list[str] = Field(
         min_length=3,
         max_length=4,
-        description="3-4 concise teaching bullet points explaining structural/idiomatic choices and correctness.",
+        description="3-4 concise technical bullet points explaining structural/idiomatic changes and correctness.",
     )
 
 
@@ -152,23 +152,47 @@ class ProblemContractSchema(BaseModel):
 
 
 def get_key_path() -> Path:
-    """Resolve backend/vertex-api-key.json dynamically relative to this module."""
-    return Path(__file__).resolve().parent / "vertex-api-key.json"
+    """Resolve local or mounted service account key path."""
+    local_path = Path(__file__).resolve().parent / "vertex-api-key.json"
+    if local_path.is_file():
+        return local_path
+    secret_path = Path("/etc/secrets/vertex-api-key.json")
+    if secret_path.is_file():
+        return secret_path
+    return local_path
 
 
 def is_key_present() -> bool:
-    """Return True when backend/vertex-api-key.json exists as a regular file."""
-    return get_key_path().is_file()
+    """Return True when a key file, env JSON, or Cloud Run ADC is available."""
+    return bool(
+        get_key_path().is_file()
+        or (os.getenv("VERTEX_SERVICE_ACCOUNT_JSON") or "").strip()
+        or os.getenv("K_SERVICE")
+    )
 
 
 def inspect_key_status() -> dict[str, Any]:
-    """Validate backend/vertex-api-key.json presence and required service-account fields locally."""
+    """Validate Vertex AI credential availability locally or via Cloud Run IAM."""
+    raw_env_json = (os.getenv("VERTEX_SERVICE_ACCOUNT_JSON") or "").strip()
+    if raw_env_json:
+        try:
+            data = json.loads(
+                raw_env_json if raw_env_json.startswith("{") else base64.b64decode(raw_env_json).decode("utf-8")
+            )
+            if isinstance(data, dict) and data.get("project_id") and data.get("private_key"):
+                return {"key_found": True, "key_valid": True, "key_error": "", "auth_mode": "env_json"}
+        except Exception as exc:
+            return {"key_found": True, "key_valid": False, "key_error": f"Invalid VERTEX_SERVICE_ACCOUNT_JSON: {exc}", "auth_mode": "env_json"}
+
     key_path = get_key_path()
     if not key_path.is_file():
+        if os.getenv("K_SERVICE"):
+            return {"key_found": True, "key_valid": True, "key_error": "", "auth_mode": "cloud_run_adc"}
         return {
             "key_found": False,
             "key_valid": False,
             "key_error": "vertex-api-key.json not found in backend/.",
+            "auth_mode": "missing",
         }
     try:
         data = json.loads(key_path.read_text(encoding="utf-8"))
@@ -176,14 +200,16 @@ def inspect_key_status() -> dict[str, Any]:
         return {
             "key_found": True,
             "key_valid": False,
-            "key_error": f"Invalid JSON in backend/vertex-api-key.json: {exc}",
+            "key_error": f"Invalid JSON in vertex-api-key.json: {exc}",
+            "auth_mode": "key_file",
         }
 
     if not isinstance(data, dict):
         return {
             "key_found": True,
             "key_valid": False,
-            "key_error": "backend/vertex-api-key.json must contain a JSON object.",
+            "key_error": "vertex-api-key.json must contain a JSON object.",
+            "auth_mode": "key_file",
         }
 
     missing = [
@@ -195,15 +221,24 @@ def inspect_key_status() -> dict[str, Any]:
             "key_found": True,
             "key_valid": False,
             "key_error": f"Missing required service account fields: {', '.join(missing)}.",
+            "auth_mode": "key_file",
         }
     if str(data.get("type")).strip() != "service_account":
         return {
             "key_found": True,
             "key_valid": False,
             "key_error": "JSON key 'type' must be 'service_account'.",
+            "auth_mode": "key_file",
         }
 
-    return {"key_found": True, "key_valid": True, "key_error": ""}
+    return {"key_found": True, "key_valid": True, "key_error": "", "auth_mode": "key_file"}
+
+
+def _build_thinking_config(model_name: str, level: str) -> types.ThinkingConfig | None:
+    """Apply thinking_level for Gemini 3/4 models so reasoning doesn't exhaust output tokens."""
+    if model_name.startswith("gemini-3") or model_name.startswith("gemini-4"):
+        return types.ThinkingConfig(thinking_level=level)
+    return None
 
 
 def probe_vertex_connection() -> dict[str, Any]:
@@ -211,7 +246,11 @@ def probe_vertex_connection() -> dict[str, Any]:
     t0 = time.monotonic()
     try:
         client, model_name, location = _build_client_for_location()
-        probe_cfg = types.GenerateContentConfig(temperature=0.0, max_output_tokens=1024)
+        probe_cfg = types.GenerateContentConfig(
+            temperature=0.0,
+            max_output_tokens=2048,
+            thinking_config=_build_thinking_config(model_name, "LOW"),
+        )
         try:
             resp = client.models.generate_content(
                 model=model_name,
@@ -222,6 +261,13 @@ def probe_vertex_connection() -> dict[str, Any]:
             if location != GLOBAL_LOCATION and _is_not_found_error(exc):
                 location = GLOBAL_LOCATION
                 client, model_name, _ = _build_client_for_location(GLOBAL_LOCATION)
+                resp = client.models.generate_content(
+                    model=model_name,
+                    contents="Reply with OK",
+                    config=probe_cfg,
+                )
+            elif "thinking" in str(exc).lower():
+                probe_cfg.thinking_config = None
                 resp = client.models.generate_content(
                     model=model_name,
                     contents="Reply with OK",
@@ -259,36 +305,55 @@ def get_runtime_config() -> dict[str, str]:
 
 
 def _build_client_for_location(location_override: str | None = None) -> tuple[genai.Client, str, str]:
-    """Build a fresh Vertex AI genai.Client authenticated strictly via vertex-api-key.json."""
-    key_path = get_key_path()
-    if not key_path.is_file():
-        raise MissingVertexKeyError(
-            "vertex-api-key.json was not found. Please paste your GCP service account JSON file at backend/vertex-api-key.json."
-        )
-
-    try:
-        key_data = json.loads(key_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise VertexClientError(
-            f"Failed to read backend/vertex-api-key.json: {exc}"
-        ) from exc
-
+    """Build a fresh Vertex AI genai.Client via service-account JSON or Cloud Run ADC."""
     cfg = get_runtime_config()
     location = location_override or cfg["location"]
     env_project = (os.getenv("GOOGLE_CLOUD_PROJECT") or "").strip()
-    key_project = str(key_data.get("project_id") or "").strip()
-    project_id = env_project or key_project
+    key_path = get_key_path()
+    raw_env_json = (os.getenv("VERTEX_SERVICE_ACCOUNT_JSON") or "").strip()
 
-    if not project_id:
-        raise VertexClientError(
-            "No project_id found in backend/vertex-api-key.json and GOOGLE_CLOUD_PROJECT is not set."
-        )
+    credentials = None
+    project_id = env_project
 
-    try:
+    if key_path.is_file():
+        try:
+            key_data = json.loads(key_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise VertexClientError(f"Failed to read vertex-api-key.json: {exc}") from exc
+        project_id = project_id or str(key_data.get("project_id") or "").strip()
         credentials = service_account.Credentials.from_service_account_file(
             str(key_path),
             scopes=[CLOUD_PLATFORM_SCOPE],
         )
+    elif raw_env_json:
+        try:
+            key_data = json.loads(
+                raw_env_json if raw_env_json.startswith("{") else base64.b64decode(raw_env_json).decode("utf-8")
+            )
+            project_id = project_id or str(key_data.get("project_id") or "").strip()
+            credentials = service_account.Credentials.from_service_account_info(
+                key_data,
+                scopes=[CLOUD_PLATFORM_SCOPE],
+            )
+        except Exception as exc:
+            raise VertexClientError(f"Invalid VERTEX_SERVICE_ACCOUNT_JSON: {exc}") from exc
+    elif os.getenv("K_SERVICE"):
+        try:
+            credentials, adc_project = google.auth.default(scopes=[CLOUD_PLATFORM_SCOPE])
+            project_id = project_id or str(adc_project or "").strip()
+        except Exception as exc:
+            raise VertexClientError(f"Cloud Run ADC initialization failed: {exc}") from exc
+    else:
+        raise MissingVertexKeyError(
+            "vertex-api-key.json was not found. Please paste your GCP service account JSON file at backend/vertex-api-key.json."
+        )
+
+    if not project_id:
+        raise VertexClientError(
+            "No GCP project_id resolved. Set GOOGLE_CLOUD_PROJECT or include project_id in vertex-api-key.json."
+        )
+
+    try:
         client = genai.Client(
             vertexai=True,
             project=project_id,
@@ -296,9 +361,7 @@ def _build_client_for_location(location_override: str | None = None) -> tuple[ge
             credentials=credentials,
         )
     except Exception as exc:
-        raise VertexClientError(
-            f"Failed to initialize Vertex AI client from backend/vertex-api-key.json: {exc}"
-        ) from exc
+        raise VertexClientError(f"Failed to initialize Vertex AI client: {exc}") from exc
 
     return client, cfg["model_name"], location
 
@@ -375,7 +438,7 @@ def _validate_response_finish_reason(response: Any) -> None:
 
     finish_reason = str(getattr(candidates[0], "finish_reason", "") or "").upper()
     if "MAX_TOKENS" in finish_reason:
-        raise VertexClientError(
+        raise VertexTruncationError(
             "Vertex AI output hit the token limit and was truncated before completing the full program."
         )
     if any(tag in finish_reason for tag in ("SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED", "SPII")):
@@ -477,7 +540,7 @@ def _generate_with_location_fallback(
     config: types.GenerateContentConfig,
     schema_cls: type[BaseModel],
 ) -> dict[str, Any]:
-    """Run stateless generate_content with global fallback on 404 and transient backoff retries."""
+    """Run stateless generate_content with global fallback, thinking fallback, and transient retries."""
     client, model_name, location = _build_client_for_location()
     active_location = location
     last_exc: Exception | None = None
@@ -496,6 +559,18 @@ def _generate_with_location_fallback(
             if active_location != GLOBAL_LOCATION and _is_not_found_error(exc):
                 active_location = GLOBAL_LOCATION
                 client, model_name, _ = _build_client_for_location(GLOBAL_LOCATION)
+                continue
+
+            # If thinking_level is unsupported by a custom model, clear it and retry immediately
+            if getattr(config, "thinking_config", None) is not None and "thinking" in str(exc).lower():
+                config.thinking_config = None
+                continue
+
+            # If output truncated from excess thinking, downgrade thinking level to LOW and retry
+            if isinstance(exc, VertexTruncationError) and retry_idx < 2:
+                if model_name.startswith("gemini-3") or model_name.startswith("gemini-4"):
+                    config.thinking_config = types.ThinkingConfig(thinking_level="LOW")
+                config.max_output_tokens = MAX_OUTPUT_TOKENS
                 continue
 
             # Retry transient 429/503/network or rare schema hiccups with short backoff
@@ -564,11 +639,13 @@ Submitted Reference Code (if any):
 """
 
     contents = _build_contents_with_attachment(prompt, question_attachment)
+    model_name = get_runtime_config()["model_name"]
     config = types.GenerateContentConfig(
         response_mime_type="application/json",
         response_schema=ProblemContractSchema,
         temperature=0.1,
         max_output_tokens=MAX_OUTPUT_TOKENS,
+        thinking_config=_build_thinking_config(model_name, "LOW"),
     )
 
     try:
@@ -601,21 +678,20 @@ def audit_code(
     problem_block = problem_statement.strip() if problem_statement and problem_statement.strip() else "Not provided."
     contract_block = json.dumps(problem_contract, indent=2) if problem_contract else "Not extracted."
 
-    prompt = f"""You are a ruthless, uncompromising competitive programming plagiarism and AI-detection judge (Codeforces / ICPC / LeetCode integrity auditor).
+    prompt = f"""You are a strict AI code plagiarism detector and structural analyzer.
 
-Evaluate the submitted {language} code strictly for signs that it was written or rewritten by an LLM (ChatGPT, Claude, Gemini, Copilot) rather than by a human contestant coding under time pressure.
+Evaluate the submitted {language} code strictly for signs that it was generated by an LLM (ChatGPT, Claude, Gemini, Copilot) rather than written naturally by a human developer/competitive programmer.
 
 Look closely for:
-1. Textbook structure & boilerplate: redundant input validation, custom exception throws, excessive helper wrappers, formal docstrings, unused imports, overly defensive null/empty checks rare in contests. (Note: on genuinely long 100+ line algorithms like segment trees or graph solvers, do NOT penalize normal helper structs/functions as boilerplate unless they contain defensive enterprise validation.)
-2. Logic predictability: hyper-canonical LLM phrasing, textbook step-by-step decomposition, over-engineered abstractions where a contestant would write compact inline logic.
-3. Comment & naming tells: high comment-to-code ratio, "Step 1 / Initialize / Edge case / Time Complexity" comments, uniformly verbose multi-word enterprise identifiers instead of terse contest names (like i, j, n, m, dp, ans, cur, l, r).
-4. Contest realism: judge whether the flow, idioms, formatting, and compactness match genuine human timed-contest code (100 = unmistakably human contest code, 0 = unmistakably synthetic AI output). Treat ChatGPT-style vertical blank-line paragraphing between short 1–3 line setup/loop steps and overly tidy textbook spacing as negative realism signals.
+1. Textbook structure & boilerplate: redundant input validation, custom exception throws, excessive helper wrappers, formal docstrings, unused imports, overly defensive null/empty checks. (Note: on genuinely long 100+ line algorithms like segment trees or graph solvers, do NOT penalize normal helper structs/functions as boilerplate unless they contain defensive enterprise validation.)
+2. Logic predictability: hyper-canonical LLM phrasing, textbook step-by-step decomposition, over-engineered abstractions where compact inline logic is natural.
+3. Comment & naming tells: high comment-to-code ratio, "Step 1 / Initialize / Edge case / Time Complexity" comments, uniformly verbose multi-word enterprise identifiers instead of terse human names (like i, j, n, m, dp, ans, cur, l, r).
+4. Human realism: judge whether the flow, idioms, formatting, and compactness match genuine human-written code (100 = unmistakably human code, 0 = unmistakably synthetic AI output). Treat ChatGPT-style vertical blank-line paragraphing between short 1–3 line setup/loop steps and overly tidy textbook spacing as negative realism signals.
 5. Topic & Constraint Alignment: when a Problem Statement, uploaded question, or Problem Contract is present, set `preserves_topic=false` and explain in `topic_drift_reason` if the code solves a different problem, drops required I/O, or violates time/space bounds. Otherwise set `preserves_topic=true` and `topic_drift_reason=""`.
 
 Rules:
 - Be skeptical. If code looks suspiciously clean, pedagogical, or textbook-structured, score ai_score high.
 - Line numbers in `flagged_lines` MUST be exact 1-based line numbers from the numbered listing below (between 1 and {total_lines}). Flag 1 to 6 of the strongest offending lines when risk > 25 (empty list only if genuinely clean).
-- `viva_questions` MUST contain 2 or 3 sharp oral defense questions referencing specific lines, edge cases, state transitions, or complexity choices in THIS exact code.
 
 Language: {language}
 Problem Statement:
@@ -630,12 +706,13 @@ Numbered Code to Audit:
 
     # Only attach multimodal binary if contract wasn't already extracted from it
     contents = prompt if problem_contract else _build_contents_with_attachment(prompt, question_attachment)
-
+    model_name = get_runtime_config()["model_name"]
     config = types.GenerateContentConfig(
         response_mime_type="application/json",
         response_schema=AuditResultSchema,
         temperature=0.1,
         max_output_tokens=MAX_OUTPUT_TOKENS,
+        thinking_config=_build_thinking_config(model_name, "LOW"),
     )
 
     try:
@@ -669,8 +746,6 @@ Numbered Code to Audit:
 
     result["flagged_lines"] = normalized_flags
     result["mistakes_summary"] = str(result.get("mistakes_summary") or "").strip()
-    questions = [str(q).strip() for q in (result.get("viva_questions") or []) if str(q).strip()]
-    result["viva_questions"] = questions[:3]
     result["preserves_topic"] = bool(result.get("preserves_topic", True))
     result["topic_drift_reason"] = str(result.get("topic_drift_reason") or "").strip()
     return result
@@ -717,16 +792,16 @@ Feedback / Why Previous Attempt Needs Improvement (MUST ADDRESS):
 Change structure/idioms relative to BOTH the original submission and prior attempts WITHOUT ever violating the Locked Problem Contract or I/O semantics!
 """
 
-    prompt = f"""You are an experienced competitive programming coach creating a complete, plagiarism-free, human-idiomatic teaching version of a student's submission.
+    prompt = f"""You are an expert code refactoring engine rewriting AI-like code into a clean, plagiarism-free, compact human-idiomatic implementation.
 
 NON-NEGOTIABLE RULES:
-1. TOPIC LOCK — ZERO DIVERSION: Strictly preserve exact I/O behavior, edge cases, and asymptotic time/space complexity specified in the Locked Problem Contract and original submission. Never change the problem being solved.
+1. TOPIC LOCK — ZERO DIVERSION: Strictly preserve exact I/O behavior, edge cases, and asymptotic time/space complexity specified in the Locked Problem Contract and original code. Never alter the algorithm's output semantics.
 2. COMPLETE CODE — ZERO TRUNCATION: Even for long 150–400+ line solutions, output the ENTIRE runnable file with all structs, helpers, imports, and `main()`/I/O. NEVER emit `// ... rest of code` or omit functions.
-3. STRUCTURAL REDESIGN (NOT RENAMING): Change actual control flow, data-structure expression, and language idioms — NEVER merely rename variables. Inline single-use wrappers, swap verbose conditionals for idiomatic contest patterns, and avoid oscillating back to prior attempt structures.
+3. STRUCTURAL REDESIGN (NOT RENAMING): Change actual control flow, data-structure expression, and language idioms — NEVER merely rename variables. Inline single-use wrappers, swap verbose conditionals for idiomatic patterns, and avoid oscillating back to prior attempt structures.
 4. STRIP AI TELLS: Remove ALL verbose LLM comments, docstrings, "Step 1 / Complexity" banners, type-annotation bloat, and defensive boilerplate (`isinstance`, `raise ValueError`, redundant null/empty checks, try/catch).
-5. COMPACT HUMAN CONTEST FORMATTING: ZERO blank lines inside functions, loops, or conditionals; use 2-space indentation; use crisp contest identifiers (`n`, `m`, `dp`, `ans`, `cur`, `l`, `r`, `adj`); in C/C++/Java/JS use tight contest spacing (`for(int i=0;i<n;i++)`, `if(cur<0)`, `cin>>x;`, `long long s=0,mn=0,ans=LLONG_MIN;`).
+5. COMPACT HUMAN FORMATTING: ZERO blank lines inside functions, loops, or conditionals; use 2-space indentation; use crisp human identifiers (`n`, `m`, `dp`, `ans`, `cur`, `l`, `r`, `adj`); in C/C++/Java/JS use tight spacing (`for(int i=0;i<n;i++)`, `if(cur<0)`, `cin>>x;`, `long long s=0,mn=0,ans=LLONG_MIN;`).
 6. Output raw, immediately runnable {language} code in `clean_code` with NO markdown fences (no ```).
-7. Output 3–4 concise teaching bullet points in `why_it_changed`.
+7. Output 3–4 concise summary bullet points in `why_it_changed` describing the structural rewrites.
 
 Language: {language}
 Problem Statement:
@@ -738,16 +813,19 @@ Locked Problem Contract:
 Latest Audit Feedback to Address:
 {feedback_json}
 {retry_block}
-Original Student Code:
+Original Source Code:
 {original_code}
 """
 
     temperature = 0.35 if (attempt_number == 1 and not retry_better) else 0.55
+    model_name = get_runtime_config()["model_name"]
+    gen_level = (os.getenv("GENERATION_THINKING_LEVEL") or ("LOW" if os.getenv("K_SERVICE") else "MEDIUM")).strip().upper()
     config = types.GenerateContentConfig(
         response_mime_type="application/json",
         response_schema=CleanCodeResultSchema,
         temperature=temperature,
         max_output_tokens=MAX_OUTPUT_TOKENS,
+        thinking_config=_build_thinking_config(model_name, gen_level),
     )
 
     try:
@@ -826,11 +904,14 @@ Locked Problem Contract:
 
     contents = _build_contents_with_attachment(prompt, question_attachment)
     temperature = 0.3 if (attempt_number == 1 and not retry_better) else 0.5
+    model_name = get_runtime_config()["model_name"]
+    gen_level = (os.getenv("GENERATION_THINKING_LEVEL") or ("LOW" if os.getenv("K_SERVICE") else "MEDIUM")).strip().upper()
     config = types.GenerateContentConfig(
         response_mime_type="application/json",
         response_schema=CleanCodeResultSchema,
         temperature=temperature,
         max_output_tokens=MAX_OUTPUT_TOKENS,
+        thinking_config=_build_thinking_config(model_name, gen_level),
     )
 
     try:

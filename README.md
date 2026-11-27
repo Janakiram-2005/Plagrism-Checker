@@ -1,41 +1,23 @@
-# CodeJudge AI — AI Code Plagiarism Checker & Clean Rewriter
+# PlagRemover AI — Friends-Only AI Code Plagiarism Remover & Rewriter
 
-A private, local-only full-stack **AI Code Plagiarism Checker** and **Evaluator–Optimizer Clean Code Rewriter** powered by Google Vertex AI (`gemini-4-hydrogen`), local style heuristics, structural fingerprinting, and sandboxed I/O verification.
-
-Paste source code into the editor to run a hybrid AI-plagiarism audit with line-level diagnostics, or generate a plagiarism-free, compact, human-idiomatic rewrite (up to 3 adaptive retries against a configurable risk threshold).
+A private **AI Code Plagiarism Checker & Clean Rewriter** powered by Google Vertex AI (`gemini-4-hydrogen`), local AST/style heuristics, 5-gram structural fingerprinting, sandboxed I/O equivalence verification, and invite-only **Google Sign-In + Admin Access Management** ready for **Google Cloud Run**.
 
 ---
 
 ## Key Features
 
-- **Strict Hybrid Plagiarism Audit (`Check Code`)**
-  - Combines stateless **Vertex AI forensic evaluation** (75%) with **local AST/regex style heuristics** (25%).
-  - Detects AI generation tells: elevated comment-to-code ratios, textbook docstrings, `Step 1 / Complexity` banners, uniform multi-word enterprise naming, defensive boilerplate, and ChatGPT-style blank-line paragraphing.
-  - Highlights flagged lines directly inside the Monaco Editor (`high` in red, `medium` in amber) with hover explanations and click-to-focus navigation.
-- **3-Retry Evaluator–Optimizer Rewriter (`Regenerate Clean` & `Retry Better`)**
-  - Rewrites flagged code into a compact, human-idiomatic version (`60%` fresh stateless AI audit + `20%` local style score + `20%` structural similarity).
-  - Enforces **compact formatting** (2-space indentation, zero blank lines inside functions/loops, tight expression spacing) via a token-aware post-processor.
-  - Supports **Retry Better** to run additional rounds seeded against prior attempts for even lower risk scores.
-  - Includes a cooperative **Cancel** control (`POST /api/cancel` + `AbortController`) to stop in-flight runs immediately.
-- **Anti-Drift & Sandboxed Equivalence Gate**
-  - Extracts a locked **Problem Contract** (algorithm, I/O layout, constraints, and test inputs) to prevent logic or topic drift across retries.
-  - Runs syntactic completeness checks across all languages and executes candidate vs original code in isolated local sandboxes (where local runtimes like Python and Node.js are available).
-- **Structural Similarity Fingerprinting**
-  - Blends normalized `difflib.SequenceMatcher` with order-independent **5-gram token Jaccard similarity** after stripping comments and normalizing identifiers—preventing variable renaming or function reordering from bypassing detection.
+- **Friends-Only Google Sign-In & Admin Access Manager**
+  - Cryptographically verifies Google Sign-In ID tokens (`google-auth`) and checks an Admin-managed allowlist before granting `HttpOnly` signed session cookies.
+  - **Admin Panel (`role === "admin"`):** Grant access by Gmail, approve or dismiss pending access requests, pause/enable friends, adjust daily Vertex API run quotas, and track daily usage.
+  - **Persistent Allowlist Storage:** Supports **Google Cloud Storage** (`ALLOWLIST_GCS_BUCKET`) on Cloud Run or local JSON (`backend/data/allowlist.json`) during local development.
+- **Hybrid AI Plagiarism Scan (`Check Plag`)**
+  - Combines stateless Vertex AI evaluation (75%) with local style heuristics (25%) to flag docstrings, `Step 1` comments, defensive boilerplate, verbose naming, and ChatGPT-style blank-line paragraphing directly inside Monaco Editor.
+- **3-Retry Clean Rewriter (`Remove Plag` & `Retry Better`)**
+  - Rewrites code into a compact, human-idiomatic implementation (2-space indentation, zero blank lines inside functions/loops, tight contest spacing) with cooperative **Cancel** and side-by-side **Diff** view (`Monaco DiffEditor`).
+- **Anti-Drift & Sandboxed I/O Equivalence Gate**
+  - Locks an immutable **Problem Contract**, checks syntactic completeness, prevents retry oscillation via **5-gram + SequenceMatcher** fingerprinting, and verifies outputs across sample/adversarial inputs in isolated local sandboxes (`Python`, `Node.js`, `C++`, `C`).
 - **Question Upload & Direct Code Synthesis (`Solve Question`)**
-  - Upload `.txt`, `.md`, `.pdf`, or problem screenshot images (`.png`, `.jpg`, `.webp`) to lock constraints or synthesize a complete, runnable, low-risk solution directly from the prompt and verify sample test cases.
-- **Persistent Risk Threshold (`Save`)**
-  - Configurable `Max Risk` slider (`10%–60%`, default `30%`) with local `Save` persistence across browser reloads.
-- **Local-Only Architecture**
-  - Runs strictly on `localhost` with zero user accounts, zero external databases, and local service-account authentication (`backend/vertex-api-key.json`).
-
----
-
-## Tech Stack
-
-- **Backend:** Python, Flask, `flask-cors`, `google-genai`, `google-auth`, `python-dotenv`, `pydantic`
-- **Frontend:** React, Vite, Tailwind CSS, `@monaco-editor/react`, `lucide-react`
-- **Supported Languages:** C++, Python, Java, JavaScript, C
+  - Upload `.txt`, `.md`, `.pdf`, or problem screenshots (`.png`, `.jpg`, `.webp`) to extract constraints or synthesize a complete, runnable, low-risk solution verified against sample tests.
 
 ---
 
@@ -44,20 +26,25 @@ Paste source code into the editor to run a hybrid AI-plagiarism audit with line-
 ```text
 Plagrism-Checker/
 ├── .gitignore
+├── .dockerignore
+├── Dockerfile                # Multi-stage Vite build + Python/Node/g++ Cloud Run runtime
 ├── README.md
 ├── backend/
-│   ├── .env.example          # GOOGLE_CLOUD_LOCATION=global, MODEL_NAME=gemini-4-hydrogen
+│   ├── .env.example
 │   ├── requirements.txt
-│   ├── app.py                # Flask API, SSE streams, and Evaluator–Optimizer loop
-│   ├── heuristics.py         # Local AI style scoring, 5-gram diff, and compact formatter
-│   ├── sandbox.py            # Completeness validator and isolated test execution
-│   └── vertex_client.py      # Stateless Vertex AI client using vertex-api-key.json
+│   ├── app.py                # Flask API, Auth/Admin routes, SPA serving, SSE pipelines
+│   ├── auth_store.py         # Google ID token verification, HMAC cookies, allowlist/quotas
+│   ├── heuristics.py         # Local style tells, 5-gram diff, and compact formatter
+│   ├── sandbox.py            # Completeness validator and isolated code runner
+│   └── vertex_client.py      # Stateless Vertex AI client (key file, env JSON, or Cloud Run ADC)
 └── frontend/
-    ├── vite.config.js        # Proxies /api -> http://localhost:5000
+    ├── vite.config.js
     ├── package.json
     └── src/
         ├── App.jsx
         └── components/
+            ├── AuthGate.jsx
+            ├── AdminPanel.jsx
             ├── TopBar.jsx
             ├── CodePanes.jsx
             └── AuditPanel.jsx
@@ -65,65 +52,38 @@ Plagrism-Checker/
 
 ---
 
-## Local Setup
-
-### 1. Prerequisites
-- Python 3.11+
-- Node.js 18+ and npm
-- A Google Cloud service account JSON key with **Vertex AI User** permissions
-
-### 2. Backend Setup
+## Local Development
 
 ```powershell
+# Terminal 1 — Backend (http://127.0.0.1:5000)
 cd backend
-python -m venv .venv
 .venv\Scripts\activate
 pip install -r requirements.txt
-```
+python app.py
 
-Configure environment variables and credentials:
-1. Copy `backend/.env.example` to `backend/.env` (uses `GOOGLE_CLOUD_LOCATION=global` and `MODEL_NAME=gemini-4-hydrogen` by default).
-2. Place your GCP service account JSON file at `backend/vertex-api-key.json`.
-
-> **Note:** Both `backend/vertex-api-key.json` and `backend/.env` are excluded via `.gitignore`. The Flask server starts cleanly even before the key file is placed and reports key readiness via `/api/health`.
-
-### 3. Frontend Setup
-
-```powershell
+# Terminal 2 — Frontend (http://localhost:5173)
 cd frontend
 npm install
-```
-
----
-
-## Running Locally
-
-Start the backend and frontend in two terminals:
-
-**Terminal 1 — Backend (`http://127.0.0.1:5000`):**
-```powershell
-cd backend
-.venv\Scripts\python.exe app.py
-```
-
-**Terminal 2 — Frontend (`http://localhost:5173`):**
-```powershell
-cd frontend
 npm run dev
 ```
 
-Open **`http://localhost:5173`** in your browser.
+- Copy `backend/.env.example` to `backend/.env` (`GOOGLE_CLOUD_LOCATION=global`, `MODEL_NAME=gemini-4-hydrogen`).
+- Place your GCP service account key at `backend/vertex-api-key.json` (gitignored).
+- When `GOOGLE_CLIENT_ID` is unset on `localhost`, local preview runs in `Local Dev` admin mode so you can inspect both the Rewriter and Admin tabs immediately; setting `GOOGLE_CLIENT_ID` enables Google Sign-In locally too.
 
 ---
 
-## API Overview
+## Deploying to Google Cloud Run
 
-| Endpoint | Method | Purpose |
-| --- | --- | --- |
-| `/api/health` | `GET` | Checks server status, `vertex-api-key.json` validity, local runtimes, and optional `?probe=1` live API check |
-| `/api/audit` / `/api/audit/stream` | `POST` | Runs the strict hybrid plagiarism audit only |
-| `/api/regenerate` / `/api/regenerate/stream` | `POST` | Runs up to 3 Evaluator–Optimizer rewrites with equivalence and topic checks |
-| `/api/solve-from-question` / `/stream` | `POST` | Synthesizes and verifies a clean solution directly from pasted or uploaded question files |
-| `/api/extract-question` | `POST` | Extracts problem text and locked contract from uploaded `.txt`, `.md`, `.pdf`, or image files |
-| `/api/judge` / `/api/judge/stream` | `POST` | Runs full end-to-end audit + 3-retry clean rewrite pipeline |
-| `/api/cancel` | `POST` | Cooperatively cancels an active streaming request by `request_id` |
+1. **Create a Google OAuth 2.0 Web Client ID** in Google Cloud Console (`Google Auth platform -> Clients`), adding your Cloud Run `https://*.run.app` origin (and `http://localhost:5173` for local auth testing) under **Authorized JavaScript origins**.
+2. **Authenticate `gcloud` & deploy from repo root:**
+   ```powershell
+   gcloud auth login
+   gcloud config set project convertionalai
+   gcloud run deploy plagremover-ai `
+     --source . `
+     --region us-central1 `
+     --allow-unauthenticated `
+     --set-env-vars "GOOGLE_CLOUD_LOCATION=global,MODEL_NAME=gemini-4-hydrogen,ADMIN_EMAIL=msjanakiram2005@gmail.com,GOOGLE_CLIENT_ID=YOUR_CLIENT_ID,SESSION_SECRET=YOUR_RANDOM_SECRET,ALLOWLIST_GCS_BUCKET=YOUR_BUCKET_NAME"
+   ```
+3. Ensure the Cloud Run runtime service account has **Vertex AI User** (and **Storage Object Admin** on `ALLOWLIST_GCS_BUCKET`).

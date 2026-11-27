@@ -1,14 +1,35 @@
-"""Flask server and 3-retry Evaluator-Optimizer loop for CodeJudge AI."""
+"""Flask server, Google Sign-In/Admin API, and 3-retry Evaluator-Optimizer loop for PlagRemover AI."""
 
 from __future__ import annotations
 
 import json
+import os
 import threading
+from pathlib import Path
 from typing import Any, Callable, Generator
 
-from flask import Flask, Response, jsonify, request, stream_with_context
+from flask import Flask, Response, jsonify, make_response, request, send_from_directory, stream_with_context
 from flask_cors import CORS
 
+from auth_store import (
+    SESSION_COOKIE_NAME,
+    SESSION_TTL_SECONDS,
+    AccessDeniedError,
+    AuthError,
+    QuotaExceededError,
+    authorize_user_profile,
+    consume_user_quota,
+    create_session_token,
+    delete_friend,
+    dismiss_pending_request,
+    get_auth_config,
+    list_admin_state,
+    resolve_current_user,
+    submit_access_request,
+    update_friend,
+    upsert_friend,
+    verify_google_token,
+)
 from heuristics import compute_local_style_score, compute_max_similarity
 from sandbox import (
     check_completeness,
@@ -36,9 +57,11 @@ MAX_RETRIES = 3
 DEFAULT_THRESHOLD = 30
 SUPPORTED_LANGUAGES = {"C++", "Python", "Java", "JavaScript", "C"}
 
-app = Flask(__name__)
+FRONTEND_DIST_DIR = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+
+app = Flask(__name__, static_folder=None)
 app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024
-CORS(app)
+CORS(app, supports_credentials=True)
 
 _CANCEL_LOCK = threading.Lock()
 _CANCELLED_REQUESTS: set[str] = set()
@@ -280,7 +303,7 @@ def _seed_retry_state(
     prev_summary = (prev_best.get("audit") or {}).get("mistakes_summary") or ""
     prev_issues = "; ".join((prev_best.get("verification") or {}).get("issues") or [])
     mistakes_note = (
-        f"Judge clicked RETRY FOR BETTER RESULTS (previous best scored {prev_score}%). "
+        f"Quality retry requested (previous best scored {prev_score}%). "
         f"Produce an even cleaner, lower-risk, more human-idiomatic implementation. {prev_summary}"
     ).strip()
     stricter_target = min(threshold, max(10, prev_score - 5))
@@ -757,9 +780,235 @@ def _stream_pipeline(
     )
 
 
+def _is_local_dev_bypass() -> bool:
+    """Allow local-only admin preview when GOOGLE_CLIENT_ID is unset on localhost."""
+    cfg = get_auth_config()
+    if cfg["google_client_id"] or cfg["is_cloud_run"]:
+        return False
+    host = (request.host or "").split(":", 1)[0].lower()
+    remote = (request.remote_addr or "").lower()
+    return host in ("localhost", "127.0.0.1") and remote in ("127.0.0.1", "::1", "localhost")
+
+
+def _current_authenticated_user() -> tuple[dict[str, Any] | None, bool]:
+    """Return (user_dict, is_local_dev_bypass)."""
+    if _is_local_dev_bypass():
+        cfg = get_auth_config()
+        return {
+            "email": cfg["admin_email"],
+            "name": "Local Admin",
+            "picture": "",
+            "role": "admin",
+            "local_dev": True,
+        }, True
+    user = resolve_current_user(request.cookies.get(SESSION_COOKIE_NAME))
+    return user, False
+
+
+def _require_user(consume_quota: bool = False) -> tuple[dict[str, Any] | None, tuple[Response, int] | None]:
+    """Verify user session (and optional daily quota) for protected endpoints."""
+    cfg = get_auth_config()
+    user, is_bypass = _current_authenticated_user()
+    if not user:
+        if not cfg["google_client_id"]:
+            return None, (
+                jsonify({
+                    "error": "GOOGLE_CLIENT_ID is not configured on this server.",
+                    "code": "AUTH_NOT_CONFIGURED",
+                }),
+                503,
+            )
+        return None, (
+            jsonify({
+                "error": "Google sign-in required. Only approved friends can use this tool.",
+                "code": "UNAUTHORIZED",
+            }),
+            401,
+        )
+
+    if consume_quota and not is_bypass:
+        try:
+            consume_user_quota(user["email"])
+        except QuotaExceededError as exc:
+            return None, (jsonify({"error": str(exc), "code": "QUOTA_EXCEEDED"}), 429)
+        except AccessDeniedError as exc:
+            return None, (jsonify({"error": str(exc), "code": "FORBIDDEN"}), 403)
+    return user, None
+
+
+def _require_admin() -> tuple[dict[str, Any] | None, tuple[Response, int] | None]:
+    """Require an authenticated admin session."""
+    user, err = _require_user(consume_quota=False)
+    if err:
+        return None, err
+    if not user or user.get("role") != "admin":
+        return None, (jsonify({"error": "Admin access required.", "code": "FORBIDDEN"}), 403)
+    return user, None
+
+
+def _is_https_request() -> bool:
+    proto = (request.headers.get("X-Forwarded-Proto") or "").split(",", 1)[0].strip().lower()
+    return request.is_secure or proto == "https"
+
+
+@app.get("/api/auth/session")
+def auth_session() -> Response:
+    """Return authentication requirements and active user profile."""
+    cfg = get_auth_config()
+    user, is_bypass = _current_authenticated_user()
+    return jsonify(
+        {
+            "auth_required": not is_bypass,
+            "local_dev_mode": is_bypass,
+            "google_client_id": cfg["google_client_id"],
+            "user": user,
+        }
+    )
+
+
+@app.post("/api/auth/google")
+def auth_google() -> tuple[Response, int] | Response:
+    """Verify Google Sign-In ID token, check admin/allowlist, and set HttpOnly cookie."""
+    payload = request.get_json(silent=True) or {}
+    id_token_str = str(payload.get("id_token") or "").strip()
+    try:
+        profile = verify_google_token(id_token_str)
+        user = authorize_user_profile(profile)
+    except AccessDeniedError as exc:
+        return jsonify(
+            {
+                "error": str(exc),
+                "code": "ACCESS_DENIED",
+                "email": exc.email,
+                "can_request_access": exc.can_request,
+                "access_status": exc.status,
+            }
+        ), 403
+    except AuthError as exc:
+        return jsonify({"error": str(exc), "code": "AUTH_ERROR"}), 401
+
+    session_val = create_session_token(user)
+    resp = make_response(jsonify({"user": user}))
+    resp.set_cookie(
+        SESSION_COOKIE_NAME,
+        session_val,
+        max_age=SESSION_TTL_SECONDS,
+        httponly=True,
+        samesite="Lax",
+        secure=_is_https_request(),
+        path="/",
+    )
+    return resp
+
+
+@app.post("/api/auth/request-access")
+def auth_request_access() -> tuple[Response, int] | Response:
+    """Submit an authenticated pending access request for admin approval."""
+    payload = request.get_json(silent=True) or {}
+    id_token_str = str(payload.get("id_token") or "").strip()
+    note = str(payload.get("note") or "").strip()
+    try:
+        profile = verify_google_token(id_token_str)
+        res = submit_access_request(profile, note)
+        return jsonify({"status": res["status"], "email": profile["email"]})
+    except AuthError as exc:
+        return jsonify({"error": str(exc), "code": "AUTH_ERROR"}), 401
+
+
+@app.post("/api/auth/logout")
+def auth_logout() -> Response:
+    """Clear the session cookie."""
+    resp = make_response(jsonify({"status": "logged_out"}))
+    resp.delete_cookie(SESSION_COOKIE_NAME, path="/")
+    return resp
+
+
+@app.get("/api/admin/users")
+def admin_list_users() -> tuple[Response, int] | Response:
+    """List allowlisted friends, pending requests, and usage stats."""
+    _, err = _require_admin()
+    if err:
+        return err
+    try:
+        return jsonify(list_admin_state())
+    except Exception as exc:
+        return jsonify({"error": f"Failed to load allowlist: {exc}", "code": "STORE_ERROR"}), 500
+
+
+@app.post("/api/admin/users")
+def admin_add_user() -> tuple[Response, int] | Response:
+    """Add or approve a friend email with a daily quota."""
+    _, err = _require_admin()
+    if err:
+        return err
+    payload = request.get_json(silent=True) or {}
+    email = str(payload.get("email") or "").strip()
+    name = str(payload.get("name") or "").strip()
+    daily_limit = payload.get("daily_limit")
+    try:
+        friend = upsert_friend(email, name, int(daily_limit) if daily_limit else None)
+        return jsonify({"friend": friend, "state": list_admin_state()})
+    except ValueError as exc:
+        return jsonify({"error": str(exc), "code": "INVALID_REQUEST"}), 400
+    except Exception as exc:
+        return jsonify({"error": f"Failed to save friend: {exc}", "code": "STORE_ERROR"}), 500
+
+
+@app.patch("/api/admin/users/<path:email>")
+def admin_patch_user(email: str) -> tuple[Response, int] | Response:
+    """Update a friend's status (active/paused), daily limit, or display name."""
+    _, err = _require_admin()
+    if err:
+        return err
+    payload = request.get_json(silent=True) or {}
+    try:
+        friend = update_friend(
+            email,
+            status=payload.get("status"),
+            daily_limit=payload.get("daily_limit"),
+            name=payload.get("name"),
+        )
+        return jsonify({"friend": friend, "state": list_admin_state()})
+    except KeyError as exc:
+        return jsonify({"error": str(exc), "code": "NOT_FOUND"}), 404
+    except ValueError as exc:
+        return jsonify({"error": str(exc), "code": "INVALID_REQUEST"}), 400
+    except Exception as exc:
+        return jsonify({"error": f"Failed to update friend: {exc}", "code": "STORE_ERROR"}), 500
+
+
+@app.delete("/api/admin/users/<path:email>")
+def admin_delete_user(email: str) -> tuple[Response, int] | Response:
+    """Remove a friend from the allowlist."""
+    _, err = _require_admin()
+    if err:
+        return err
+    try:
+        delete_friend(email)
+        return jsonify({"state": list_admin_state()})
+    except Exception as exc:
+        return jsonify({"error": f"Failed to delete friend: {exc}", "code": "STORE_ERROR"}), 500
+
+
+@app.delete("/api/admin/requests/<path:email>")
+def admin_dismiss_request(email: str) -> tuple[Response, int] | Response:
+    """Dismiss a pending access request."""
+    _, err = _require_admin()
+    if err:
+        return err
+    try:
+        dismiss_pending_request(email)
+        return jsonify({"state": list_admin_state()})
+    except Exception as exc:
+        return jsonify({"error": f"Failed to dismiss request: {exc}", "code": "STORE_ERROR"}), 500
+
+
 @app.post("/api/cancel")
-def cancel_pipeline() -> Response:
+def cancel_pipeline() -> Response | tuple[Response, int]:
     """Cooperatively cancel an in-flight audit, regeneration, or solve request."""
+    _, err = _require_user(consume_quota=False)
+    if err:
+        return err
     payload = request.get_json(silent=True) or {}
     req_id = str(payload.get("request_id") or "").strip()
     with _CANCEL_LOCK:
@@ -773,7 +1022,7 @@ def cancel_pipeline() -> Response:
 
 
 @app.get("/api/health")
-def health() -> Response:
+def health() -> Response | tuple[Response, int]:
     """Return server status, key validation, local runtimes, and optional live API probe."""
     cfg = get_runtime_config()
     key_info = inspect_key_status()
@@ -782,11 +1031,15 @@ def health() -> Response:
         "key_found": key_info["key_found"],
         "key_valid": key_info["key_valid"],
         "key_error": key_info["key_error"],
+        "auth_mode": key_info.get("auth_mode", ""),
         "location": cfg["location"],
         "model": cfg["model_name"],
         "runtimes": get_available_runtimes(),
     }
     if request.args.get("probe") in ("1", "true", "yes"):
+        _, err = _require_user(consume_quota=False)
+        if err:
+            return err
         payload["api_probe"] = probe_vertex_connection()
     return jsonify(payload)
 
@@ -794,6 +1047,9 @@ def health() -> Response:
 @app.post("/api/extract-question")
 def extract_question() -> tuple[Response, int] | Response:
     """Parse an uploaded question file (.txt/.md/.pdf/image) into text and problem contract."""
+    _, err = _require_user(consume_quota=True)
+    if err:
+        return err
     try:
         payload = request.get_json(silent=True) or {}
         _, _, problem_statement, _, attachment = _parse_judge_payload(payload, require_code=False)
@@ -814,7 +1070,10 @@ def extract_question() -> tuple[Response, int] | Response:
 
 @app.post("/api/audit")
 def audit_only() -> tuple[Response, int] | Response:
-    """Run strict forensic audit only on student submission."""
+    """Run strict forensic audit only on submitted code."""
+    _, err = _require_user(consume_quota=True)
+    if err:
+        return err
     try:
         payload = request.get_json(silent=True) or {}
         code, language, problem_statement, threshold, attachment = _parse_judge_payload(payload)
@@ -832,6 +1091,9 @@ def audit_only() -> tuple[Response, int] | Response:
 @app.post("/api/audit/stream")
 def audit_only_stream() -> Response | tuple[Response, int]:
     """Stream strict forensic audit events without running regeneration."""
+    _, err = _require_user(consume_quota=True)
+    if err:
+        return err
     try:
         payload = request.get_json(silent=True) or {}
         code, language, problem_statement, threshold, attachment = _parse_judge_payload(payload)
@@ -848,7 +1110,10 @@ def audit_only_stream() -> Response | tuple[Response, int]:
 
 @app.post("/api/regenerate")
 def regenerate() -> tuple[Response, int] | Response:
-    """Generate and verify clean human-idiomatic teaching code (up to 3 retries)."""
+    """Generate and verify clean human-idiomatic rewritten code (up to 3 retries)."""
+    _, err = _require_user(consume_quota=True)
+    if err:
+        return err
     try:
         payload = request.get_json(silent=True) or {}
         code, language, problem_statement, threshold, attachment = _parse_judge_payload(payload)
@@ -883,6 +1148,9 @@ def regenerate() -> tuple[Response, int] | Response:
 @app.post("/api/regenerate/stream")
 def regenerate_stream() -> Response | tuple[Response, int]:
     """Stream clean-code regeneration attempts, equivalence checks, and audit scores over SSE."""
+    _, err = _require_user(consume_quota=True)
+    if err:
+        return err
     try:
         payload = request.get_json(silent=True) or {}
         code, language, problem_statement, threshold, attachment = _parse_judge_payload(payload)
@@ -917,6 +1185,9 @@ def regenerate_stream() -> Response | tuple[Response, int]:
 @app.post("/api/solve-from-question")
 def solve_question_endpoint() -> tuple[Response, int] | Response:
     """Synthesize and verify a full clean solution directly from an uploaded/pasted question."""
+    _, err = _require_user(consume_quota=True)
+    if err:
+        return err
     try:
         payload = request.get_json(silent=True) or {}
         _, language, problem_statement, threshold, attachment = _parse_judge_payload(payload, require_code=False)
@@ -946,6 +1217,9 @@ def solve_question_endpoint() -> tuple[Response, int] | Response:
 @app.post("/api/solve-from-question/stream")
 def solve_question_stream() -> Response | tuple[Response, int]:
     """Stream full-code generation and sample-test verification from a question over SSE."""
+    _, err = _require_user(consume_quota=True)
+    if err:
+        return err
     try:
         payload = request.get_json(silent=True) or {}
         _, language, problem_statement, threshold, attachment = _parse_judge_payload(payload, require_code=False)
@@ -974,7 +1248,10 @@ def solve_question_stream() -> Response | tuple[Response, int]:
 
 @app.post("/api/judge")
 def judge() -> tuple[Response, int] | Response:
-    """Audit student code and run the up-to-3-retry Evaluator-Optimizer refinement loop."""
+    """Audit code and run the up-to-3-retry Evaluator-Optimizer refinement loop."""
+    _, err = _require_user(consume_quota=True)
+    if err:
+        return err
     try:
         payload = request.get_json(silent=True) or {}
         code, language, problem_statement, threshold, attachment = _parse_judge_payload(payload)
@@ -999,6 +1276,9 @@ def judge() -> tuple[Response, int] | Response:
 @app.post("/api/judge/stream")
 def judge_stream() -> Response | tuple[Response, int]:
     """Stream live Evaluator-Optimizer pipeline events over Server-Sent Events."""
+    _, err = _require_user(consume_quota=True)
+    if err:
+        return err
     try:
         payload = request.get_json(silent=True) or {}
         code, language, problem_statement, threshold, attachment = _parse_judge_payload(payload)
@@ -1020,5 +1300,21 @@ def judge_stream() -> Response | tuple[Response, int]:
     )
 
 
+@app.get("/")
+@app.get("/<path:subpath>")
+def serve_frontend(subpath: str = "") -> Response | tuple[Response, int]:
+    """Serve the built React frontend in Cloud Run / production deployments."""
+    if subpath.startswith("api/"):
+        return jsonify({"error": "Requested API endpoint was not found.", "code": "NOT_FOUND"}), 404
+    if FRONTEND_DIST_DIR.is_dir():
+        target = FRONTEND_DIST_DIR / subpath
+        if subpath and target.is_file():
+            return send_from_directory(FRONTEND_DIST_DIR, subpath)
+        index_file = FRONTEND_DIST_DIR / "index.html"
+        if index_file.is_file():
+            return send_from_directory(FRONTEND_DIST_DIR, "index.html")
+    return jsonify({"message": "PlagRemover AI API server running. Run Vite frontend dev server or build frontend/dist."})
+
+
 if __name__ == "__main__":
-    app.run(host="127.0.0.1", port=5000, debug=True)
+    app.run(host="127.0.0.1", port=int(os.getenv("PORT") or "5000"), debug=True)
